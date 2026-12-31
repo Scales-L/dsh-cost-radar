@@ -102,6 +102,23 @@ window.__ModuleLoader__.load({
       }).filter((s) => s.value > 0)
     }
 
+    // Top donut of the sidebar: only the latest billed step (e.g. step 21),
+    // showing which call it made and what that single step cost. The whole
+    // round (steps 1..21) is the separate bucket donut below.
+    function currentStepChart(steps) {
+      const list = Array.isArray(steps) ? steps : []
+      const current = list.length ? list[0] : null
+      const slices = current ? stepChartSlices([current]) : []
+      return {
+        current,
+        stepNo: current ? (current.step ?? '—') : '—',
+        label: slices.length ? slices[0].name : (current ? (current.label || '模型回复') : ''),
+        calls: current ? (Number(current.calls) || 1) : 0,
+        total: current ? (Number(current.costCny) || 0) : 0,
+        slices,
+      }
+    }
+
     const S = {
       panel: { height: '100%', overflow: 'auto', boxSizing: 'border-box', padding: '20px 24px 32px', display: 'flex', flexDirection: 'column', gap: '12px', color: C.text, fontFamily: 'inherit', fontSize: '13px', lineHeight: 1.5 },
       sidePanel: { height: '100%', overflow: 'auto', boxSizing: 'border-box', padding: '12px 12px 20px', display: 'flex', flexDirection: 'column', gap: '10px', color: C.text, fontFamily: 'inherit', fontSize: '12px', lineHeight: 1.45 },
@@ -366,8 +383,8 @@ window.__ModuleLoader__.load({
     }
 
     // Per-turn spend (sidebar right pane + conversation tab):
-    //   top donut    — one slice per executed step (each step's own charge, newest first);
-    //   bottom donut — whole round grouped by billing bucket (sidebar only);
+    //   top donut    — the latest single step only (what it called + what it cost);
+    //   bottom donut — whole round grouped by billing bucket (1..latest step, sidebar only);
     //   step list    — every step can be opened to show its own pie and tools.
     function StepSpend(props) {
       const live = props.live || {}
@@ -375,7 +392,8 @@ window.__ModuleLoader__.load({
       const steps = (live.turn && Array.isArray(live.turn.stepList) && live.turn.stepList.length ? live.turn.stepList : (live.session && live.session.recentSteps) || [])
       const isTurn = !!(live.turn && Array.isArray(live.turn.stepList) && live.turn.stepList.length)
       const total = isTurn ? (Number(live.turn.costCny) || 0) : steps.reduce((n, st) => n + (Number(st.costCny) || 0), 0)
-      const slices = stepChartSlices(steps)
+      const current = currentStepChart(steps)
+      const slices = current.slices
       const limit = props.limit || 36
       let round = null
       if (props.roundPie && isTurn) {
@@ -387,26 +405,28 @@ window.__ModuleLoader__.load({
       return h('div', { style: S.chartCard },
         h('div', { style: S.chartHead },
           h('div', null,
-            h('div', { style: S.chartTitle }, props.title || '每步花费'),
-            h('div', { style: S.chartSub }, isTurn ? `本轮总费用（已计费 ${fmtInt(live.turn.steps ?? steps.length)} 步 · 每步单独计费，按最近执行倒序）` : `最近步骤（${Math.min(steps.length, limit)} 步 · 每步单独计费，点开看饼图）`)),
-          h('div', { style: S.chartTotal }, fmtCxMoney(total))),
+            h('div', { style: S.chartTitle }, current.current ? `当前步花费 · 第 ${current.stepNo} 步` : (props.title || '当前步花费')),
+            h('div', { style: S.chartSub }, current.current
+              ? `只统计当前最近已计费的单步（第 ${current.stepNo} 步）：${current.label} · ${fmtInt(current.calls)} 次调用`
+              : '还没有已计费的当前步骤')),
+          h('div', { style: S.chartTotal }, fmtCxMoney(current.total))),
         steps.length
           ? h('div', { style: S.donutWrap },
-              h(Donut, { parts: slices, total, size: 132, centerValue: fmtCxMoney(total), centerSub: isTurn ? `第 ${live.turn.number ?? '—'} 轮` : '最近步骤', ariaLabel: '每步花费占比' }),
+              h(Donut, { parts: slices, total: current.total, size: 132, centerValue: fmtCxMoney(current.total), centerSub: current.current ? `第 ${current.stepNo} 步` : '当前步骤', ariaLabel: '当前单步花费' }),
               slices.length
-                ? h('div', { style: { ...S.legend, flex: '1 1 170px', minWidth: 0, maxHeight: '210px', overflowY: 'auto', paddingRight: '4px' } }, ...slices.map((s) => h('div', { key: s.key, style: S.legendRow, 'data-step-part': s.key, title: `第 ${s.step} 步 · ${s.name} · ${fmtInt(s.calls)} 次` },
+                ? h('div', { style: { ...S.legend, flex: '1 1 170px', minWidth: 0, maxHeight: '210px', overflowY: 'auto', paddingRight: '4px', 'data-current-step': String(current.stepNo) } }, ...slices.map((s) => h('div', { key: s.key, style: S.legendRow, 'data-step-part': s.key, title: `第 ${s.step} 步 · ${s.name} · ${fmtInt(s.calls)} 次` },
                     h('span', { style: { ...S.legendDot, background: s.color } }),
-                    h('span', { style: S.legendLabel }, s.label),
-                    h('span', { style: S.legendAmt }, fmtCxMoney(s.value)),
-                    h('span', { style: S.legendPct }, total > 0 ? `${((s.value / total) * 100).toFixed(1)}%` : '0%'))))
-                : h('div', { style: S.empty }, '这些步骤还没有可展示的已计费金额。'))
+                    h('span', { style: S.legendLabel }, `第 ${s.step} 步 · ${s.name}`),
+                    h('span', { style: S.legendAmt }, fmtCxMoney(current.total)),
+                    h('span', { style: S.legendPct }, '100.0%'))))
+                : h('div', { style: S.empty }, '当前步骤还没有可展示的已计费金额。'))
           : h('div', { style: S.empty }, '还没有可展示的步骤明细（会话日志里还没有已计费的助手调用）。'),
         props.roundPie && round
           ? h('div', { style: S.roundPie, 'data-round-pie': '1' },
               h('div', { style: S.roundPieHead },
                 h('div', null,
                   h('div', { style: S.chartTitle }, '本轮整轮 · 计费桶构成'),
-                  h('div', { style: S.chartSub }, `汇总本轮全部 ${fmtInt(live.turn.steps ?? steps.length)} 步的已计费分桶，合计与上方本轮总费用一致。`)),
+                  h('div', { style: S.chartSub }, isTurn ? `累计本轮第 1 至第 ${fmtInt(live.turn.steps ?? steps.length)} 步的全部已计费分桶，整轮合计与对话底部「本轮费用」一致。` : `汇总最近 ${Math.min(steps.length, limit)} 步的已计费分桶。`)),
                 h('div', { style: S.chartTotal }, fmtRoundMoney(round.total))),
               round.parts.length
                 ? h('div', { style: S.donutWrap },
@@ -706,10 +726,10 @@ window.__ModuleLoader__.load({
         data ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
           h(StepSpend, {
             live: live || {},
-            title: '每步花费 · 本轮',
+            title: '当前单步花费',
             limit: 20,
             roundPie: true,
-            hint: '上方「每步花费」环图按步骤单独计费：每个已计费步骤一片，按最近执行倒序，颜色与下方步骤列表一致。下方「本轮整轮」环图按计费桶汇总本轮全部步骤（输入 / 缓存读取 / 缓存写入 / 输出 / 推理），保持整轮构成。再下方列出每一步的计费分桶；点任意一步可展开该步自己的饼图与工具。',
+            hint: '上方「当前单步花费」环图只统计最近一个已计费步骤：显示该步做了什么调用与消耗金额；下方「本轮整轮」环图按计费桶累计本轮第 1 至第 N 步的全部费用（输入 / 缓存读取 / 缓存写入 / 输出 / 推理）。再下方列出每一步的计费分桶；点任意一步可展开该步自己的饼图与工具。',
           }),
           wf ? h('div', { style: { ...S.chartCard, padding: '10px 12px', gap: '6px' } },
             h('div', { style: S.chartHead },
@@ -919,7 +939,7 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots'],
-      __test: { callColor, leafKeyOfClient, bucketColor, stepColor, stepChartSlices, Donut, roundPartSlices, fmtRoundMoney, fmtCxMoney },
+      __test: { callColor, leafKeyOfClient, bucketColor, stepColor, stepChartSlices, currentStepChart, Donut, roundPartSlices, fmtRoundMoney, fmtCxMoney },
       apply(ctx) {
         try {
           ctx.slots.inject('conversation.view', () =>

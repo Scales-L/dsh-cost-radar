@@ -961,7 +961,7 @@ test('0.9 sidebar dual donut: every-round bucket slices merge, keep bucket color
   }
 })
 
-test('0.10 sidebar top donut: one slice per executed step (no call-type merge); bottom bucket donut stays; totals formatting', async () => {
+test('0.10.1 sidebar top donut: current single step only (call + cost); bottom cumulative bucket donut stays; totals formatting', async () => {
   const fs = await import('node:fs')
   const vm = await import('node:vm')
   const path = await import('node:path')
@@ -971,7 +971,7 @@ test('0.10 sidebar top donut: one slice per executed step (no call-type merge); 
   const sandbox = { window: { __ModuleLoader__: { load(d) { sandbox.__def = d } }, addEventListener() {}, dispatchEvent() {} }, console, setTimeout, clearTimeout }
   vm.runInNewContext(clientSrc, sandbox)
   const plugin = sandbox.__def.factory((id) => (id === 'react' ? ReactStub : {}))
-  const { stepChartSlices, stepColor, fmtRoundMoney, fmtCxMoney } = plugin.__test
+  const { stepChartSlices, currentStepChart, stepColor, fmtRoundMoney, fmtCxMoney } = plugin.__test
   const steps = [
     { turn: 17, step: 17, kind: 'model', tools: ['read'], label: '读取文件', costCny: 0.02, calls: 1 },
     { turn: 17, step: 16, kind: 'model', tools: ['read'], label: '读取文件', costCny: 0.03, calls: 1 },
@@ -987,14 +987,31 @@ test('0.10 sidebar top donut: one slice per executed step (no call-type merge); 
   const grown = stepChartSlices([{ turn: 17, step: 18, kind: 'model', tools: ['cua'], label: '电脑操作', costCny: 0.01, calls: 1 }, ...steps])
   assert.equal(grown.find((s) => s.step === 17).color, slices[0].color, 'a step keeps its color when later steps are appended')
   assert.equal(stepChartSlices([{ turn: 17, step: 18, kind: 'model', tools: [], label: '模型回复', costCny: 0 }]).length, 0, 'zero-cost steps are not charted')
+  const top = currentStepChart(steps)
+  assert.equal(top.stepNo, 17, 'the top donut uses the newest billed step only')
+  assert.equal(top.current.step, 17)
+  assert.equal(top.slices.length, 1, 'the top donut is a single step, never a multi-step series')
+  assert.equal(top.slices[0].step, 17)
+  assert.equal(top.slices[0].value, 0.02)
+  assert.equal(top.total, 0.02)
+  assert.ok(top.label.includes('读取文件'))
+  assert.equal(top.slices[0].color, stepColor(steps[0]))
+  const advanced = currentStepChart([{ turn: 17, step: 18, kind: 'model', tools: ['cua'], label: '电脑操作', costCny: 0.01, calls: 1 }, ...steps])
+  assert.equal(advanced.stepNo, 18, 'when step 18 is reached the top donut shows step 18')
+  assert.deepEqual(Array.from(advanced.slices, (s) => s.step), [18])
+  assert.equal(advanced.total, 0.01)
+  const emptyTop = currentStepChart([])
+  assert.equal(emptyTop.slices.length, 0)
+  assert.equal(emptyTop.total, 0)
   assert.equal(fmtRoundMoney(0.006027), '¥0.006')
   assert.equal(fmtRoundMoney(0.004204), '¥0.0042')
   assert.equal(fmtRoundMoney(0.2049), '¥0.2049')
   assert.equal(fmtCxMoney(0.004204), '¥0.004204')
   assert.equal(fmtCxMoney(0.000904674), '¥0.000905')
-  for (const text of ['stepChartSlices(steps)', '每步单独计费，按最近执行倒序', '每个已计费步骤一片', 'roundPartSlices(rawParts, total)']) {
+  for (const text of ['currentStepChart(steps)', '只统计当前最近已计费的单步', '累计本轮第 1 至第', 'roundPartSlices(rawParts, total)']) {
     assert.ok(clientSrc.includes(text), 'client missing ' + text)
   }
+  assert.ok(!clientSrc.includes('每个已计费步骤一片'), 'the old multi-step top-donut hint must be gone')
   assert.ok(!clientSrc.includes('按「不同调用」汇总本轮费用'), 'old call-type aggregate hint is gone')
 })
 
@@ -1004,7 +1021,7 @@ test('0.10 package rename: unscoped dsh-cost-radar in package/bundle/client/loca
   const here = path.dirname(fileURLToPath(import.meta.url))
   const pkg = JSON.parse(fs.readFileSync(path.join(here, '..', 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-cost-radar')
-  assert.equal(pkg.version, '0.10.0')
+  assert.equal(pkg.version, '0.10.1')
   assert.ok(pkg.homepage.includes('github.com/Scales-L/dsh-cost-radar'))
   assert.ok(pkg.repository.url.includes('github.com/Scales-L/dsh-cost-radar.git'))
   const patch = fs.readFileSync(path.join(here, '..', 'cordis.patch.yml'), 'utf8')
