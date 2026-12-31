@@ -1,17 +1,18 @@
-# dsh-cost-guard · DSH Cost Guard
+# @scales-l/dsh-cost-guard · DSH Cost Guard
 
 > DSH 插件（显示名 **DSH Cost Guard**，主面板页签「费用计算」，右侧栏页签「费用」）：实时读取 `dsh-cost-meter` 的费用明细，在「DSH Cost Guard」会话页签里用卡片与横向条形图显示**本轮与整场会话的实时费用构成**（工具类别已并入 Codex 原生调用），把「原本可能花多少 → 每个环节各减掉多少 → 实际花了多少」排成**本对话 / 整天两套费用瀑布**，并给出「可优化空间（机会）」「长期优化视角（30 天视角）」；同时插件会**自动执行安全的费用优化**（修剪超大工具结果、上下文压力过高时触发官方压缩、记录所用插件与次数）。只读本地数据，不写任何账本。
 
 ## 0.9.0 新增（右侧栏双环形图：每步花费 + 本轮整轮计费桶）
 
+- **包名与相关名称迁移**：npm 包名、Cordis bundle 的 `name` 与客户端模块 id 统一改为 `@scales-l/dsh-cost-guard`；插件内的瀑布归因、长期项与插件费用评估也显示新包名。Cordis 入口 `id`、host 导出名、路由 `/cost-guard/*`、事件 `dsh-cost-guard:ready` / `dsh-cost-guard:refresh`、`localStorage`/侧栏槽位 id、设置与数据目录 `storages/dsh-cost-guard` 保持原值，避免已有配置、页签位置和与 Codex 桥接的联动失效；旧 profile 依赖 `dsh-cost-guard` 会在费用评估中归一为新包名条目，不会重复计入。
 - **上饼图：每步花费按调用类型汇总**。沿用 0.7/0.8 的固定分色与图例（金额、占比），下方按时间倒序列出最近的计费步骤。
 - **下饼图：本轮整轮按计费桶汇总**。新增 `turn.parts`（由 `summarizeParts` 汇总本轮全部已计费步骤的 `step.rows`：输入 / 缓存读取 / 缓存写入 / 输出 / 推理），以独立环形图 + 图例显示；颜色与单步饼图的计费桶颜色一致，便于上下对照（图 1 样式）。
 - **超长轮次不截断**：上饼图的类别改用本轮全量 `turn.categories`，下饼图使用全量 `turn.parts`；步骤列表仍只保留最近 36 步，但不再影响两个环形图的合计与占比。若整轮金额与分桶合计有尾差，自动归入「其他未细分」，两图总额严格一致。
-- **测试**：新增 `summarizeParts` / 超 36 步整轮汇总用例与客户端双饼图切片用例，`node test/guard.test.mjs` 共 **31** 项通过。
+- **测试**：新增 `summarizeParts` / 超 36 步整轮汇总用例、客户端双饼图切片用例与 scoped 包名/旧依赖归一用例，`node test/guard.test.mjs` 共 **32** 项通过。
 
 ## 0.8.0 新增（界面更名、正式文案与报表导出）
 
-- **名称与页签**：对外显示名统一为 **DSH Cost Guard**；会话页签改为「费用计算」，右侧栏页签改为「费用」。包名与入口 id（`dsh-cost-guard`）不变，已保存的设置、数据与页签位置不受影响。
+- **名称与页签**：对外显示名统一为 **DSH Cost Guard**；会话页签改为「费用计算」，右侧栏页签改为「费用」。0.8.0 时包名与入口 id（`dsh-cost-guard`）不变；0.9.0 起包名迁移为 `@scales-l/dsh-cost-guard`，入口/存储/事件 id 仍保留原值，已保存的设置、数据与页签位置不受影响。
 - **文案正式化**：面板、提示词与说明中的「省钱」类表述统一改为「减少费用」「优化收益」「优化空间」等含义明确的写法；金额口径不变，瀑布仍只统计插件实际产生的费用优化，不计官方缓存命中与峰谷价差。
 - **每步分桶金额常显**：右侧栏每一步的折叠标题下直接列出该步各计费桶（未缓存输入 / 缓存读取 / 缓存写入 / 输出 / 推理）的金额，无需展开即可对比。
 - **导出报表**：主面板右上角与右侧栏新增「导出」按钮，将当前会话的费用报告下载为 JSON 文件（仅展示数据，不改变计算与设置）。
@@ -54,7 +55,7 @@
   - 各项口径：
     1. **上下文压缩**（本对话 / 今日按会话花费占比分摊；billion-context）：`(原始对话体积 − 当前上下文压力) × 缓存读取单价 × 已发生批数`，即压缩后少重复读的那部分上下文；原始体积超过窗口的部分同样按缓存读价计。今日=各活跃会话按「今日该会话花费 ÷ 会话总花费（含 Codex）」分摊。归因 `billion-context（上下文压缩）`。
     2. **批量工具调用少跑的步骤**（本对话 / 今日；dsh-batch-tool-calls）：从会话投影 `contextTimeline` 的每步结构统计「一步里连续发出 ≥2 个工具」的步数，`少跑的步数 = Σ(每步工具数 − 1)`，按该会话「总花费 ÷ 总助手步数」得到每步均价后相乘；今日按会话花费占比分摊。归因 `dsh-batch-tool-calls（批量工具调用）`。
-    3. **工具结果自动修剪**（本对话 / 今日；dsh-cost-guard 自身）：按自动优化记录本（`autoBook`）中成功的修剪所释放的 tokens（4 字符 ≈ 1 token）× 缓存读取单价估算；只有本插件真的执行过修剪才出现。归因 `dsh-cost-guard（自动修剪工具结果）`。
+    3. **工具结果自动修剪**（本对话 / 今日；`@scales-l/dsh-cost-guard` 自身）：按自动优化记录本（`autoBook`）中成功的修剪所释放的 tokens（4 字符 ≈ 1 token）× 缓存读取单价估算；只有本插件真的执行过修剪才出现。归因 `@scales-l/dsh-cost-guard（自动修剪工具结果）`。
   - **本插件自身运行成本**：不调用模型、只读本地文件与费用接口，运行成本 ¥0、减少费用 ¥0，在整天瀑布下方单列一行说明，不参与扣减。
   - 未计入的项：DeepSeek 自动上下文缓存、峰谷错峰价差（属于平台计费/排程带来的价差，属于平台计费带来的价差，不计为插件优化贡献）；复核/管理占比、失败调用、上下文瘦身目标等也不再计入已发生的费用优化，只保留为下方的机会与建议。
   - `codex-cost-bridge` 作为归因支撑位（不直接降低费用、开销 ≈ ¥0）：没有它，Codex 花费进不了本对话与今日合计。
@@ -65,7 +66,7 @@
 - **长期优化视角（30 天视角 · 历史对照）**
   - 插件实测优化收益（上下文压缩 / 批量工具调用 / 自动修剪）按今日水平 × 30 天线性外推；另列**多日会话拆分假设**（多日会话实付合计 vs 按活跃天数 × 单日会话中位数）与输出精简的假设对照。所有长期数字均带「预计」标记，是量级参考不是承诺。
 - **已装插件 · 费用评估**
-  - 读取 profile 的 `package.json` 依赖列表，逐个说明与费用相关的插件实际在做什么：**已量化**（billion-context、dsh-batch-tool-calls、dsh-cost-guard 本身，显示本对话 / 今日优化收益）、**间接**（@agi-fans/dsh-better 提示词深化、dsh-tool-budget 工具预算、dsh-claude-preset，收益无法单独归因）、**支撑位**（dsh-cost-meter、dsh-codexserver-cost-bridge、cc-safety-net、dsh-plugin-codex-app-server）、**不直接影响费用**（dsh-context、dsh-better-sidebar、dsh-pet）；其余不在清单内的依赖只计数。
+  - 读取 profile 的 `package.json` 依赖列表，逐个说明与费用相关的插件实际在做什么：**已量化**（billion-context、dsh-batch-tool-calls、`@scales-l/dsh-cost-guard` 本身，显示本对话 / 今日优化收益）、**间接**（@agi-fans/dsh-better 提示词深化、dsh-tool-budget 工具预算、dsh-claude-preset，收益无法单独归因）、**支撑位**（dsh-cost-meter、dsh-codexserver-cost-bridge、cc-safety-net、dsh-plugin-codex-app-server）、**不直接影响费用**（dsh-context、dsh-better-sidebar、dsh-pet）；其余不在清单内的依赖只计数。
 - **自动优化（插件自动执行，真实动作，不是对照估算）**
   - **自动修剪超大工具结果**：每 `autoPruneEveryMs`（默认 30 秒）对活动会话调用 DSH 官方 `toolResultPruner.pruneSession(agent.session)`，把过大的旧工具结果替换为可回读的阴影引用（DSH 的压缩取回机制可还原）；记录修剪次数、块数、字符数（tokens 按 4 字符≈1 token 估算）。
   - **自动压缩上下文**：当会话投影的上下文压力 ≥ `autoCompactPct`（默认 0.85，即 85%）且本轮不在进行中（`turnOpen=false`）时，调用 DSH 官方 `compaction.compactNow(agent, signal)`，每会话冷却 `autoCompactCooldownMs`（默认 10 分钟）。如果当前预设/策略拒绝（返回 null 或抛错），只记录「未执行/被拒绝」，不重试、不影响对话。
@@ -79,6 +80,7 @@
   - 与 guard 同时启用时，`codex-cost-bridge` 独立的「Codex 用量」会话页签会自动收起，统一在这里查看（guard 加载时设置 `window.__DSH_COST_GUARD_ACTIVE__` 并广播 `dsh-cost-guard:ready`；bridge 1.2.2+ 据此不注册或撤回自己的视图；未装/未启用 guard 时 bridge 页签照常显示）。
 ## 安装与依赖
 
+- npm（推荐）：`npm install @scales-l/dsh-cost-guard`，或在 DSH 插件页填写 `@scales-l/dsh-cost-guard`。npm 上未加 scope 的同名包 `dsh-cost-guard` 由其他维护者发布，与本插件无关。
 - GitHub 仓库：<https://github.com/Scales-L/dsh-cost-guard>。可在 DSH 插件页粘贴仓库地址安装，或下载分发包 / 源码目录后用 `plugin_manager install_bundle` 安装。
 - 依赖：`dsh-cost-meter`（费用明细、账本与价格表）与 `codex-cost-bridge`（Codex 按会话归因与状态）；二者缺失时自动降级（实时构成显示不可用、Codex 区显示无可归因用量），不会报错。
 
@@ -118,11 +120,11 @@ node --check index.js; node --check client.js; node --check lib/guard.js; node -
 node test/guard.test.mjs
 ```
 
-测试覆盖（31 个）：任务分类、分位数、峰时判定、账本+桥接合并、双作用域优化项数值（sessionItems / dayItems，仅 compress/batch/prune/self）、插件费用评估（已量化/间接/支撑位/其他计数）、自动修剪记账接入瀑布、机会项（context/output/outputDay）、未知会话、上下文压力口径、回合开关/最后回合读取、`buildLive` 会话与当前轮类别聚合（本地化类别名）、两套费用瀑布（本对话 / 整天）基线一致性与链条连续、长期视角（历史单日/多日会话、30 天外推、拆分假设）、HTTP 路由鉴权/方法校验与 trajectory 透传、`codex` 按会话汇总、guard 与 bridge 页签互斥接线、自动优化记录本的统计/汇总、报告携带自动优化快照与今日会话列表（用于构成图）、双环形图（每步调用固定分色、整轮计费桶汇总、超 36 步不截断、尾差归入「其他未细分」），以及客户端关键文案与不出现旧文案的静态检查。
+测试覆盖（32 个）：任务分类、分位数、峰时判定、账本+桥接合并、双作用域优化项数值（sessionItems / dayItems，仅 compress/batch/prune/self）、插件费用评估（已量化/间接/支撑位/其他计数）、自动修剪记账接入瀑布、机会项（context/output/outputDay）、未知会话、上下文压力口径、回合开关/最后回合读取、`buildLive` 会话与当前轮类别聚合（本地化类别名）、两套费用瀑布（本对话 / 整天）基线一致性与链条连续、长期视角（历史单日/多日会话、30 天外推、拆分假设）、HTTP 路由鉴权/方法校验与 trajectory 透传、`codex` 按会话汇总、guard 与 bridge 页签互斥接线、自动优化记录本的统计/汇总、报告携带自动优化快照与今日会话列表（用于构成图）、双环形图（每步调用固定分色、整轮计费桶汇总、超 36 步不截断、尾差归入「其他未细分」）、scoped 包名与旧 profile 依赖归一，以及客户端关键文案与不出现旧文案的静态检查。
 
 ## 版本
 
-- **0.9.0**：右侧栏「费用」面板改为双环形图：上图为每步花费（按调用类型固定分色），下图为本轮整轮计费桶构成（输入 / 缓存读取 / 缓存写入 / 输出 / 推理）；整轮类别与分桶由 host 全量汇总，不再随最近 36 步列表截断；单步饼图与列表保留。
+- **0.9.0**：npm 包名、Cordis bundle 名称与客户端模块 id 迁移为 `@scales-l/dsh-cost-guard`（入口/存储/事件 id 保留以兼容旧数据）；右侧栏「费用」面板改为双环形图：上图为每步花费（按调用类型固定分色），下图为本轮整轮计费桶构成（输入 / 缓存读取 / 缓存写入 / 输出 / 推理）；整轮类别与分桶由 host 全量汇总，不再随最近 36 步列表截断；单步饼图与列表保留。
 - **0.5.0**：只统计插件实际优化，不再把平台自动行为当优化收益——
   - 费用瀑布改为「上下文压缩 → 批量工具调用少跑的步骤 →（如有）工具结果自动修剪 → 实际花费」，去掉平台自动缓存红利、峰谷价差、复核/管理瘦身与失败止损等平台/目标口径项；分「本对话」与「整天（今日 DSH+Codex）」两套，长期视角改为实测优化收益 ×30 天 + 多日会话拆分假设 + 输出精简假设。
   - 批量工具调用优化收益由投影 `contextTimeline` 的「单步多工具」结构反推少跑的步骤 × 每步均价；上下文压缩优化收益按会话花费占比分摊到今日；本插件自动修剪的优化收益接入瀑布（今日只算今日的修剪动作）。

@@ -1,4 +1,4 @@
-# dsh-cost-guard：DSH Cost Guard（实时费用 + 费用瀑布 + 自动优化）。
+# @scales-l/dsh-cost-guard：DSH Cost Guard（实时费用 + 费用瀑布 + 自动优化）；Cordis 入口 id 仍为 dsh-cost-guard。
 # 读取 dsh-cost-meter 的 ledger.json / 实时轨迹与 codex-cost-bridge 的 state.json、会话投影缓存：
 #   - 显示本轮（思考中）与整场会话的实时费用构成（代码中文化的工具类别，并把 Codex 原生调用并入类别图）；
 #   - 「本对话」「整天」两套费用瀑布（原本可能 → 逐项减少费用 → 实际花费）、机会清单与 30 天长期视角；
@@ -23,4 +23,4 @@
 #     autoCompactCooldownMs: 600000 # 同一会话自动压缩最小间隔（毫秒）
 - insert:
     - id: dsh-cost-guard
-      name: 'dsh-cost-guard'
+      name: '@scales-l/dsh-cost-guard'

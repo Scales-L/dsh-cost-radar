@@ -90,7 +90,7 @@ test('predict falls back to all history when type peers < 2 and never predicts b
 })
 
 test('buildReport async: expected optimization ledger values', async () => {
-  const profileDeps = { 'billion-context': '1', 'dsh-batch-tool-calls': '1', 'dsh-cost-guard': '1', 'cc-safety-net': '1', 'dsh-tool-budget': '1', 'some-ui-plugin': '1' }
+  const profileDeps = { 'billion-context': '1', 'dsh-batch-tool-calls': '1', '@scales-l/dsh-cost-guard': '1', 'cc-safety-net': '1', 'dsh-tool-budget': '1', 'some-ui-plugin': '1' }
   const r = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, profileDeps } })
   assert.equal(r.ok, true)
   assert.ok(Math.abs(r.today.totalCny - 12.9) < 1e-9)
@@ -153,7 +153,7 @@ test('buildReport async: expected optimization ledger values', async () => {
   assert.ok(byOwner['dsh-batch-tool-calls（批量工具调用）'])
   assert.ok(Math.abs(byOwner['dsh-batch-tool-calls（批量工具调用）'].savedCny - 1.58) < 1e-9)
   assert.ok(!byOwner['DeepSeek 自动上下文缓存（平台）'])
-  assert.ok(byOwner['dsh-cost-guard（本插件，自动）'])
+  assert.ok(byOwner['@scales-l/dsh-cost-guard（本插件，自动）'])
   assert.ok(byOwner['codex-cost-bridge（归因桥接，自动）']?.support)
   // plugin audit: quantified savings per plugin + qualitative notes for other installed plugins
   const pa = Object.fromEntries(r.pluginAudit.items.map((p) => [p.name, p]))
@@ -162,7 +162,7 @@ test('buildReport async: expected optimization ledger values', async () => {
   assert.ok(Math.abs(pa['billion-context'].savedTodayCny - 1.32 * shareA) < 1e-9)
   assert.equal(pa['dsh-batch-tool-calls'].status, 'quantified')
   assert.ok(Math.abs(pa['dsh-batch-tool-calls'].savedTodayCny - 0.4) < 1e-9)
-  assert.equal(pa['dsh-cost-guard'].status, 'quantified')
+  assert.equal(pa['@scales-l/dsh-cost-guard'].status, 'quantified')
   assert.equal(pa['cc-safety-net'].status, 'support')
   assert.equal(pa['dsh-tool-budget'].status, 'indirect')
   assert.equal(r.pluginAudit.otherCount, 0)
@@ -437,14 +437,14 @@ test('autoBook wiring: pruned tool results become a quantified prune item (sessi
   // 50,000 tokens × ¥0.02/M = ¥0.001
   assert.ok(Math.abs(sByKey.prune.savedCny - 0.001) < 1e-12)
   assert.ok(Math.abs(dByKey.prune.savedCny - 0.001) < 1e-12)
-  assert.equal(sByKey.prune.owner, 'dsh-cost-guard（自动修剪工具结果）')
+  assert.equal(sByKey.prune.owner, '@scales-l/dsh-cost-guard（自动修剪工具结果）')
   assert.deepEqual(r.waterfalls.session.steps.map((s) => s.key), ['compress', 'batch', 'prune'])
   assert.deepEqual(r.waterfalls.day.steps.map((s) => s.key), ['compress', 'batch', 'prune'])
   const pa = Object.fromEntries(r.pluginAudit.items.map((p) => [p.name, p]))
-  assert.ok(Math.abs(pa['dsh-cost-guard'].savedTodayCny - 0.001) < 1e-12)
-  // with an empty injected profileDeps, only dsh-cost-guard is listed (always present)
+  assert.ok(Math.abs(pa['@scales-l/dsh-cost-guard'].savedTodayCny - 0.001) < 1e-12)
+  // with an empty injected profileDeps, only the canonical scoped self package is listed (always present)
   const rEmpty = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, autoBook, profileDeps: {} } })
-  assert.deepEqual(rEmpty.pluginAudit.items.map((p) => p.name), ['dsh-cost-guard'])
+  assert.deepEqual(rEmpty.pluginAudit.items.map((p) => p.name), ['@scales-l/dsh-cost-guard'])
 })
 
 test('long session split estimate: multi-day sessions vs single-day median (hypothetical)', async () => {
@@ -784,7 +784,7 @@ test('0.6 analyzer: classify unknown plugins by text, never quantify unknown sav
     assert.equal(by[n].savedTodayCny, 0)
   }
   assert.ok(Math.abs(by['billion-context'].savedTodayCny - 0.2) < 1e-9)
-  assert.equal(by['dsh-cost-guard'].status, 'quantified')
+  assert.equal(by['@scales-l/dsh-cost-guard'].status, 'quantified')
   assert.equal(res.items.length, 6)
 })
 
@@ -793,7 +793,7 @@ test('0.6 client wiring: right sidebar, folds, settings, step donut, opportuniti
   const path = await import('node:path')
   const here = path.dirname(fileURLToPath(import.meta.url))
   const clientSrc = fs.readFileSync(path.join(here, '..', 'client.js'), 'utf8')
-  for (const text of ['sidebarRightTabs', 'sidebar.right.pane.tab', 'sidebar.right.pane.tab.title', "SIDEBAR_ID = 'dsh-cost-guard'", 'StepSpend', 'SettingsPanel', '/cost-guard/settings', 'function Fold', '收起设置', '手动项（需你配合，全部归在这里）']) {
+  for (const text of ['sidebarRightTabs', 'sidebar.right.pane.tab', 'sidebar.right.pane.tab.title', "id: '@scales-l/dsh-cost-guard'", "SIDEBAR_ID = 'dsh-cost-guard'", 'StepSpend', 'SettingsPanel', '/cost-guard/settings', 'function Fold', '收起设置', '手动项（需你配合，全部归在这里）']) {
     assert.ok(clientSrc.includes(text), 'client missing ' + text)
   }
   assert.ok(!clientSrc.includes('说人话'))
@@ -906,6 +906,31 @@ test('0.9 sidebar dual donut: every-round bucket slices merge, keep bucket color
   for (const text of ["data-round-pie': '1'", 'roundPie: true', 'roundPartSlices(rawParts, total)', '__test: { callColor, leafKeyOfClient, bucketColor, Donut, roundPartSlices }']) {
     assert.ok(clientSrc.includes(text), 'client missing ' + text)
   }
+})
+
+test('0.9 package rename: scoped package/bundle/client ids with legacy profile dependency canonicalized', async () => {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const pkg = JSON.parse(fs.readFileSync(path.join(here, '..', 'package.json'), 'utf8'))
+  assert.equal(pkg.name, '@scales-l/dsh-cost-guard')
+  const patch = fs.readFileSync(path.join(here, '..', 'cordis.patch.yml'), 'utf8')
+  assert.ok(patch.includes('- id: dsh-cost-guard'))
+  assert.ok(patch.includes("name: '@scales-l/dsh-cost-guard'"))
+  const clientSrc = fs.readFileSync(path.join(here, '..', 'client.js'), 'utf8')
+  assert.ok(clientSrc.includes("id: '@scales-l/dsh-cost-guard'"))
+  assert.ok(clientSrc.includes("window.dispatchEvent(new Event('dsh-cost-guard:ready'))"), 'bridge protocol event id stays compatible')
+
+  const legacy = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, profileDeps: { 'dsh-cost-guard': '1' } } })
+  const legacyBy = Object.fromEntries(legacy.pluginAudit.items.map((p) => [p.name, p]))
+  assert.ok(legacyBy['@scales-l/dsh-cost-guard'], 'legacy unscoped dependency maps to the scoped self entry')
+  assert.ok(!legacyBy['dsh-cost-guard'], 'legacy self entry is not duplicated')
+  assert.equal(legacyBy['@scales-l/dsh-cost-guard'].status, 'quantified')
+  assert.equal(legacy.pluginAudit.items.length, 1)
+
+  const both = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, profileDeps: { 'dsh-cost-guard': '1', '@scales-l/dsh-cost-guard': '1' } } })
+  assert.equal(both.pluginAudit.items.length, 1, 'scoped + legacy dependency is counted once')
+  assert.equal(both.pluginAudit.items[0].name, '@scales-l/dsh-cost-guard')
 })
 
 for (const [name, fn] of tests) {

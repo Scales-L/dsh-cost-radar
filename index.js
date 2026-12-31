@@ -1,5 +1,5 @@
 /**
- * dsh-cost-guard — Host side (v0.6).
+ * @scales-l/dsh-cost-guard（Cordis plugin id: dsh-cost-guard） — Host side (v0.6).
  *
  * 1) Report route: GET /cost-guard/report?id=<session> returns the live fee
  *    breakdown, waterfall savings ledger (only plugin-caused savings), manual
@@ -40,7 +40,7 @@ const JSON_HEADERS = {
 
 const PROMPT_REVIEW_NAME = 'dsh-cost-guard:final-review'
 const PROMPT_REVIEW_TEXT = [
-  '【费用与效率守则 · 最终审查（dsh-cost-guard 自动注入）】',
+  '【费用与效率守则 · 最终审查（@scales-l/dsh-cost-guard 自动注入）】',
   '在开始动手前与给出最终答复前，各做一次快速检查：',
   '1. 先读任务单/关键文件再动手；能用一次检索或读取拿到的信息，不拆成多次同类调用。',
   '2. 同一工具、同一参数不要连续重复调用；上一次调用失败时不要原样重试——先读报错、缩小范围或换思路。',

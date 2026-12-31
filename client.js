@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-cost-guard',
+  id: '@scales-l/dsh-cost-guard',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -184,7 +184,7 @@ window.__ModuleLoader__.load({
         if (!data || typeof document === 'undefined') return
         const at = new Date()
         const stamp = at.toISOString().replace(/[:.]/g, '-')
-        const payload = { exportedAt: at.toISOString(), plugin: 'dsh-cost-guard', sessionId: String(sessionId || ''), report: data }
+        const payload = { exportedAt: at.toISOString(), plugin: '@scales-l/dsh-cost-guard', sessionId: String(sessionId || ''), report: data }
         const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' })
         const url = URL.createObjectURL(blob)
         const a = document.createElement('a')
@@ -563,7 +563,7 @@ window.__ModuleLoader__.load({
           h('div', null,
             h('div', { style: { ...S.chartTitle, display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } }, '自动优化',
               h('span', { style: { ...S.pill, color: on ? C.good : C.secondary, borderColor: on ? C.good : C.border } }, on ? '运行中' : '已关闭'),
-              h('span', { style: S.pill }, 'dsh-cost-guard 自执行')),
+              h('span', { style: S.pill }, '@scales-l/dsh-cost-guard 自执行')),
             h('div', { style: S.chartSub }, `每 ${Math.round((a.thresholds?.pruneEveryMs || 30000) / 1000)} 秒检查一次；上下文压力 ≥ ${Math.round((a.thresholds?.compactPct || 0.85) * 100)}% 且会话空闲时尝试自动压缩`)),
           h('div', { style: { ...S.chartTotal, fontSize: '16px', color: on ? C.good : C.secondary } }, on ? '自动运行' : '已暂停')),
         h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
@@ -775,7 +775,7 @@ window.__ModuleLoader__.load({
         const turnOpen = !!live.turnOpen
         const turnNo = live.turn?.number ?? live.lastTurn
 
-        children.push(h('div', { style: S.note, key: 'note' }, '数字实时取自 cost-meter 的费用明细：本轮消耗在思考中每完成一次调用就计入，上下文占用按 DSH 口径。费用瀑布只统计插件实际优化（billion-context 上下文压缩、dsh-batch-tool-calls 批量工具调用、dsh-cost-guard 自动修剪/压缩/拦截无效调用），不把平台自动的缓存命中、峰谷价差算成优化收益；Codex 原生调用已作为独立类别并入本会话与今日构成。金额均为本地估算，带「预计」的是假设性对照，不是账单。'))
+        children.push(h('div', { style: S.note, key: 'note' }, '数字实时取自 cost-meter 的费用明细：本轮消耗在思考中每完成一次调用就计入，上下文占用按 DSH 口径。费用瀑布只统计插件实际优化（billion-context 上下文压缩、dsh-batch-tool-calls 批量工具调用、@scales-l/dsh-cost-guard 自动修剪/压缩/拦截无效调用），不把平台自动的缓存命中、峰谷价差算成优化收益；Codex 原生调用已作为独立类别并入本会话与今日构成。金额均为本地估算，带「预计」的是假设性对照，不是账单。'))
 
         children.push(h('div', { style: S.cards, key: 'cards' },
           h(Card, {
