@@ -1,17 +1,17 @@
 {
-  "name": "@scales-l/dsh-cost-guard",
-  "version": "0.9.1",
+  "name": "dsh-cost-radar",
+  "version": "0.10.0",
   "type": "module",
-  "description": "DSH Cost Guard：实时读取 cost-meter 费用明细，用卡片、环形图与条形图显示本轮/每步花费/整场会话费用构成（工具类别含 Codex 原生调用）、今日按会话与 Codex 构成；右侧栏逐步花费环形图面板；本对话/整天两套费用瀑布（只算插件实际优化）、机会折叠块、插件费用评估；自动修剪超大工具结果、空闲时机会式压缩、拦截空命令与重复调用、注入最终审查提示词，并提供多选项设置。不写账本。",
+  "description": "DSH Cost Radar：根据 DSH 会话日志与价格表自行计算实时费用，用卡片、环形图与条形图显示本轮/每步花费/整场会话费用构成（工具类别含 Codex 原生调用）、今日按会话与 Codex 构成；右侧栏双环形图面板（上方按已执行步骤单独计费，下方汇总本轮整轮计费桶）；本对话/整天两套费用瀑布（只算插件实际优化）、机会折叠块、插件费用评估；自动修剪超大工具结果、空闲时机会式压缩、拦截空命令与重复调用、注入最终审查提示词，并提供多选项设置。不读也不写 cost-meter 账本；cost-meter 缺失时仍可独立计算。",
   "license": "MIT",
   "author": "Scales-L",
-  "homepage": "https://github.com/Scales-L/dsh-cost-guard#readme",
+  "homepage": "https://github.com/Scales-L/dsh-cost-radar#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/Scales-L/dsh-cost-guard.git"
+    "url": "git+https://github.com/Scales-L/dsh-cost-radar.git"
   },
   "bugs": {
-    "url": "https://github.com/Scales-L/dsh-cost-guard/issues"
+    "url": "https://github.com/Scales-L/dsh-cost-radar/issues"
   },
   "keywords": ["deepseek-harness", "dsh", "dsh-plugin", "cost", "live-fee", "cost-optimization-waterfall", "budget-guard"],
   "main": "./index.js",
@@ -22,10 +22,10 @@
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
-  "files": ["index.js", "client.js", "lib/*.js", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "LICENSE", "test/*.mjs"],
+  "files": ["index.js", "client.js", "lib/*.js", "lib/*.json", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "LICENSE", "test/*.mjs"],
   "scripts": {
     "test": "node test/guard.test.mjs",
-    "check": "node --check index.js && node --check client.js && node --check lib/guard.js && node --check lib/auto.js && node --check lib/analyzer.js"
+    "check": "node --check index.js && node --check client.js && node --check lib/guard.js && node --check lib/auto.js && node --check lib/analyzer.js && node --check lib/selfcost.js"
   },
   "engines": { "node": ">=22" },
   "dsh": {

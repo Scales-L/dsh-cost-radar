@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@scales-l/dsh-cost-guard',
+  id: 'dsh-cost-radar',
   factory(require) {
     const React = require('react')
     const h = React.createElement
@@ -78,6 +78,28 @@ window.__ModuleLoader__.load({
     }
     function bucketColor(bucket, index) {
       return BUCKET_COLORS[bucket] || OTHER_COLORS[(Number(index) || 0) % OTHER_COLORS.length]
+    }
+    // Per-step donut: one distinct, stable color per executed step (step number
+    // within the round), so the same step keeps its color in the donut, legend
+    // and expandable step list even after more steps are appended.
+    function stepColor(item, fallbackIndex = 0) {
+      const raw = Number(item && item.step)
+      const n = Number.isFinite(raw) && raw > 0 ? raw : (Number(fallbackIndex) || 0) + 1
+      const hue = ((n - 1) * 137.508 + 205) % 360
+      return `hsl(${hue.toFixed(1)}, 68%, 62%)`
+    }
+    function stepChartSlices(steps) {
+      return (Array.isArray(steps) ? steps : []).map((st, i) => {
+        const tools = Array.isArray(st.tools) ? st.tools.map(String).filter(Boolean) : []
+        const name = Array.isArray(st.tools) && st.tools.length ? ((st.label && st.label !== '模型回复') ? st.label : tools.join(' + ')) : (st.label || '模型回复')
+        const stepNo = st.step ?? i + 1
+        return {
+          key: `${st.turn || 0}-${st.step || i}-${leafKeyOfClient(st)}`,
+          step: stepNo, name, value: Number(st.costCny) || 0, color: stepColor(st, i),
+          calls: Number(st.calls) || 1,
+          label: `第 ${stepNo} 步 · ${name}`,
+        }
+      }).filter((s) => s.value > 0)
     }
 
     const S = {
@@ -177,8 +199,9 @@ window.__ModuleLoader__.load({
     const fmtMoney = (n) => `¥${(Number(n) || 0).toFixed(2)}`
     const fmtPct = (n) => `${(Number(n) || 0).toFixed(1)}%`
     const fmtCxMoney = (n) => { const v = Number(n) || 0; return `¥${v.toFixed(v !== 0 && Math.abs(v) < 0.01 ? 6 : 4)}` }
-    // Round totals use the same precision as the conversation footer: ¥x.xxx below ¥0.01, then ¥x.xxxx.
-    const fmtRoundMoney = (n) => { const v = Number(n) || 0; return `¥${v.toFixed(v !== 0 && Math.abs(v) < 0.01 ? 3 : 4)}` }
+    // Round totals follow the conversation footer: up to 4 decimals, trailing zeros trimmed
+    // (0.006027 → ¥0.006, 0.004204 → ¥0.0042). The per-step chart keeps fmtCxMoney precision.
+    const fmtRoundMoney = (n) => { const s = (Number(n) || 0).toFixed(4).replace(/\.?0+$/, ''); return `¥${s || '0'}` }
     // Download the full computed report (per-step parts, waterfalls, plugin audit,
     // optimizer state and settings snapshot) as a UTF-8 JSON file. Client-side only.
     const exportReport = (data, sessionId) => {
@@ -186,12 +209,12 @@ window.__ModuleLoader__.load({
         if (!data || typeof document === 'undefined') return
         const at = new Date()
         const stamp = at.toISOString().replace(/[:.]/g, '-')
-        const payload = { exportedAt: at.toISOString(), plugin: '@scales-l/dsh-cost-guard', sessionId: String(sessionId || ''), report: data }
+        const payload = { exportedAt: at.toISOString(), plugin: 'dsh-cost-radar', sessionId: String(sessionId || ''), report: data }
         const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' })
         const url = URL.createObjectURL(blob)
         const a = document.createElement('a')
         a.href = url
-        a.download = 'dsh-cost-guard-' + (String(sessionId || 'session').slice(-8) || 'session') + '-' + stamp + '.json'
+        a.download = 'dsh-cost-radar-' + (String(sessionId || 'session').slice(-8) || 'session') + '-' + stamp + '.json'
         a.style.display = 'none'
         document.body.appendChild(a)
         a.click()
@@ -342,49 +365,17 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // Per-turn spend (sidebar right pane + conversation tab): donut by call type
-    // with a fixed distinct color per call; legend shows tool consumption; every
-    // step can be opened to show its own pie (input/cache read/cache write/
-    // output/reasoning) and tools.
+    // Per-turn spend (sidebar right pane + conversation tab):
+    //   top donut    — one slice per executed step (each step's own charge, newest first);
+    //   bottom donut — whole round grouped by billing bucket (sidebar only);
+    //   step list    — every step can be opened to show its own pie and tools.
     function StepSpend(props) {
       const live = props.live || {}
       const [openStep, setOpenStep] = useState(null)
       const steps = (live.turn && Array.isArray(live.turn.stepList) && live.turn.stepList.length ? live.turn.stepList : (live.session && live.session.recentSteps) || [])
       const isTurn = !!(live.turn && Array.isArray(live.turn.stepList) && live.turn.stepList.length)
-      const turnCats = isTurn && Array.isArray(live.turn.categories) ? live.turn.categories : []
       const total = isTurn ? (Number(live.turn.costCny) || 0) : steps.reduce((n, st) => n + (Number(st.costCny) || 0), 0)
-      const groups = []
-      const idx = new Map()
-      if (turnCats.length) {
-        // Whole current round: categories from buildLive cover every step,
-        // even when stepList only carries the latest 36 rows.
-        for (const c of turnCats) {
-          const rk = c.key || leafKeyOfClient(c)
-          const g = { key: rk, name: c.label || '模型回复', kind: String(c.kind || ''), tools: Array.isArray(c.tools) ? c.tools.map(String) : [], costCny: Number(c.costCny) || 0, calls: Number(c.calls) || 0 }
-          g.color = callColor(g)
-          idx.set(rk, g)
-          groups.push(g)
-        }
-      } else {
-        for (const st of steps) {
-          const rk = leafKeyOfClient(st)
-          if (!idx.has(rk)) {
-            const toolNames = Array.isArray(st.tools) ? st.tools.filter(Boolean) : []
-            const name = toolNames.length
-              ? ((st.label && st.label !== '模型回复') ? st.label : toolNames.join(' + '))
-              : (st.label || '模型回复')
-            const g = { key: rk, name, kind: String(st.kind || ''), tools: Array.isArray(st.tools) ? st.tools.map(String) : [], costCny: 0, calls: 0 }
-            g.color = callColor(g)
-            idx.set(rk, g)
-            groups.push(g)
-          }
-          const g = idx.get(rk)
-          g.costCny += Number(st.costCny) || 0
-          g.calls += Number(st.calls) || 0
-        }
-      }
-      groups.sort((a, b) => b.costCny - a.costCny || a.name.localeCompare(b.name))
-      const slices = groups.map((g) => ({ key: g.key, label: g.name, value: g.costCny, color: g.color }))
+      const slices = stepChartSlices(steps)
       const limit = props.limit || 36
       let round = null
       if (props.roundPie && isTurn) {
@@ -393,22 +384,23 @@ window.__ModuleLoader__.load({
           : steps.flatMap((st) => Array.isArray(st.parts) ? st.parts : [])
         round = roundPartSlices(rawParts, total)
       }
-      const totalMoney = props.roundPie && isTurn ? fmtRoundMoney : fmtCxMoney
       return h('div', { style: S.chartCard },
         h('div', { style: S.chartHead },
           h('div', null,
             h('div', { style: S.chartTitle }, props.title || '每步花费'),
-            h('div', { style: S.chartSub }, isTurn ? `本轮总费用（已计费 ${fmtInt(live.turn.steps ?? steps.length)} 步 · 每步列出计费分桶，点开看饼图）` : `最近步骤（${Math.min(steps.length, limit)} 步 · 每步列出计费分桶，点开看饼图）`)),
-          h('div', { style: S.chartTotal }, totalMoney(total))),
+            h('div', { style: S.chartSub }, isTurn ? `本轮总费用（已计费 ${fmtInt(live.turn.steps ?? steps.length)} 步 · 每步单独计费，按最近执行倒序）` : `最近步骤（${Math.min(steps.length, limit)} 步 · 每步单独计费，点开看饼图）`)),
+          h('div', { style: S.chartTotal }, fmtCxMoney(total))),
         steps.length
           ? h('div', { style: S.donutWrap },
-              h(Donut, { parts: slices, total, size: 132, centerValue: totalMoney(total), centerSub: isTurn ? `第 ${live.turn.number ?? '—'} 轮` : '最近步骤', ariaLabel: '每步花费占比' }),
-              h('div', { style: { ...S.legend, flex: '1 1 170px', minWidth: 0 } }, ...groups.map((g) => h('div', { key: g.key, style: S.legendRow, 'data-step-part': g.key },
-                h('span', { style: { ...S.legendDot, background: g.color } }),
-                h('span', { style: S.legendLabel, title: g.name }, g.name),
-                h('span', { style: S.legendAmt }, fmtCxMoney(g.costCny)),
-                h('span', { style: S.legendPct }, total > 0 ? `${((g.costCny / total) * 100).toFixed(1)}%` : '0%')))))
-          : h('div', { style: S.empty }, '还没有可展示的步骤明细（cost-meter 轨迹接口未返回步骤）。'),
+              h(Donut, { parts: slices, total, size: 132, centerValue: fmtCxMoney(total), centerSub: isTurn ? `第 ${live.turn.number ?? '—'} 轮` : '最近步骤', ariaLabel: '每步花费占比' }),
+              slices.length
+                ? h('div', { style: { ...S.legend, flex: '1 1 170px', minWidth: 0, maxHeight: '210px', overflowY: 'auto', paddingRight: '4px' } }, ...slices.map((s) => h('div', { key: s.key, style: S.legendRow, 'data-step-part': s.key, title: `第 ${s.step} 步 · ${s.name} · ${fmtInt(s.calls)} 次` },
+                    h('span', { style: { ...S.legendDot, background: s.color } }),
+                    h('span', { style: S.legendLabel }, s.label),
+                    h('span', { style: S.legendAmt }, fmtCxMoney(s.value)),
+                    h('span', { style: S.legendPct }, total > 0 ? `${((s.value / total) * 100).toFixed(1)}%` : '0%'))))
+                : h('div', { style: S.empty }, '这些步骤还没有可展示的已计费金额。'))
+          : h('div', { style: S.empty }, '还没有可展示的步骤明细（会话日志里还没有已计费的助手调用）。'),
         props.roundPie && round
           ? h('div', { style: S.roundPie, 'data-round-pie': '1' },
               h('div', { style: S.roundPieHead },
@@ -424,12 +416,12 @@ window.__ModuleLoader__.load({
                       h('span', { style: S.legendLabel, title: p.label }, p.label),
                       h('span', { style: S.legendAmt }, fmtCxMoney(p.value)),
                       h('span', { style: S.legendPct }, round.total > 0 ? `${((p.value / round.total) * 100).toFixed(1)}%` : '0%')))))
-                : h('div', { style: S.empty }, '本轮还没有返回计费桶明细（cost-meter 只给了步骤级合计）。'))
+                : h('div', { style: S.empty }, '本轮还没有返回计费桶明细（还没有已计费的助手调用）。'))
           : null,
         steps.length
           ? h('div', { style: S.steps }, ...steps.slice(0, limit).map((st, i) => {
               const rk = leafKeyOfClient(st)
-              const g = idx.get(rk) || { color: callColor(st) }
+              const g = { color: stepColor(st, i) }
               const sk = `${st.turn || 0}-${st.step || i}-${rk}`
               const open = openStep === sk
               const parts = (Array.isArray(st.parts) ? st.parts : []).filter((p) => (Number(p.costCny) || 0) > 0 || (Number(p.tokens) || 0) > 0)
@@ -460,7 +452,7 @@ window.__ModuleLoader__.load({
                   h('div', { style: { ...S.legend, flex: '1 1 170px', minWidth: 0 } }, ...partLegend)))
                 detailChildren.push(h('div', { key: 'tok', style: S.formula }, `tokens：${parts.map((p) => `${p.label} ${fmtInt(p.tokens)}`).join(' · ')}`))
               } else {
-                detailChildren.push(h('div', { key: 'empty', style: S.empty }, '该步没有返回更细的计费分桶（cost-meter 只给了步骤级合计）。'))
+                detailChildren.push(h('div', { key: 'empty', style: S.empty }, '该步没有返回更细的计费分桶。'))
               }
               return h('div', { key: sk },
                 stepHead,
@@ -468,7 +460,7 @@ window.__ModuleLoader__.load({
                 open ? h('div', { style: S.stepDetail, 'data-step-detail': sk }, ...detailChildren) : null)
             }))
           : null,
-        props.hint ? h('div', { style: S.formula }, props.hint) : h('div', { style: S.formula }, '数据取自 cost-meter 按步骤费用明细（只含已计费调用；正在流式生成的那一次在完成后才计入）。同一类调用的颜色固定；每步下方直接列出计费分桶，点开可查看该步饼图。'))
+        props.hint ? h('div', { style: S.formula }, props.hint) : h('div', { style: S.formula }, '数据由插件根据 DSH 会话日志自行计算（只含已完成调用；正在流式生成的那一次在完成后才计入）。上方环图每一步单独一片，颜色与下方步骤列表的圆点一致；每步下方直接列出计费分桶，点开可查看该步自己的饼图。'))
     }
 
     // Waterfall: one stacked bar (saved segments + actual) followed by itemized steps.
@@ -566,7 +558,7 @@ window.__ModuleLoader__.load({
           h('div', null,
             h('div', { style: { ...S.chartTitle, display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } }, '自动优化',
               h('span', { style: { ...S.pill, color: on ? C.good : C.secondary, borderColor: on ? C.good : C.border } }, on ? '运行中' : '已关闭'),
-              h('span', { style: S.pill }, '@scales-l/dsh-cost-guard 自执行')),
+              h('span', { style: S.pill }, 'dsh-cost-radar 自执行')),
             h('div', { style: S.chartSub }, `每 ${Math.round((a.thresholds?.pruneEveryMs || 30000) / 1000)} 秒检查一次；上下文压力 ≥ ${Math.round((a.thresholds?.compactPct || 0.85) * 100)}% 且会话空闲时尝试自动压缩`)),
           h('div', { style: { ...S.chartTotal, fontSize: '16px', color: on ? C.good : C.secondary } }, on ? '自动运行' : '已暂停')),
         h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
@@ -626,7 +618,7 @@ window.__ModuleLoader__.load({
         h('span', { style: S.itemNote }, hint))
       return h('div', { style: S.settings },
         h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'space-between' } },
-          h('b', { style: { fontSize: '13.5px' } }, 'DSH Cost Guard · 设置'),
+          h('b', { style: { fontSize: '13.5px' } }, 'DSH Cost Radar · 设置'),
           h('button', { type: 'button', style: S.buttonMini, onClick: props.onClose }, '收起设置')),
         CB('autoOptimize', '总开关：自动优化', '关闭后下面的修剪 / 压缩 / 提示词审查 / 无效调用拦截全部暂停'),
         CB('autoPrune', '自动修剪超大工具结果', '达到阈值的工具结果做可逆裁剪，减少缓存重读'),
@@ -640,7 +632,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
           h('button', { type: 'button', style: S.buttonPrimary, onClick: save, disabled: saving }, saving ? '保存中…' : '保存设置'),
           msg ? h('span', { style: { ...S.itemNote, color: msg.startsWith('保存失败') ? C.danger : C.good } }, msg) : null),
-        h('div', { style: S.formula }, '设置保存在本机 DSH 数据目录的 storages/dsh-cost-guard/settings.json；只影响DSH Cost Guard自己的自动动作，不会修改 cost-meter 或桥接插件。'))
+        h('div', { style: S.formula }, '设置保存在本机 DSH 数据目录的 storages/dsh-cost-guard/settings.json；只影响 DSH Cost Radar 自己的自动动作，不会修改 cost-meter 或桥接插件。'))
     }
 
     // Merge Codex native usage into the tool/category composition as its own slice.
@@ -717,7 +709,7 @@ window.__ModuleLoader__.load({
             title: '每步花费 · 本轮',
             limit: 20,
             roundPie: true,
-            hint: '上方环图按「不同调用」汇总本轮费用，同一种调用固定同一种颜色；下方环图按计费桶汇总本轮整轮费用（输入 / 缓存读取 / 缓存写入 / 输出 / 推理），合计与上方一致。再下方按时间倒序（最近在上）列出每一步的计费分桶；点任意一步可展开该步自己的饼图与工具。',
+            hint: '上方「每步花费」环图按步骤单独计费：每个已计费步骤一片，按最近执行倒序，颜色与下方步骤列表一致。下方「本轮整轮」环图按计费桶汇总本轮全部步骤（输入 / 缓存读取 / 缓存写入 / 输出 / 推理），保持整轮构成。再下方列出每一步的计费分桶；点任意一步可展开该步自己的饼图与工具。',
           }),
           wf ? h('div', { style: { ...S.chartCard, padding: '10px 12px', gap: '6px' } },
             h('div', { style: S.chartHead },
@@ -732,8 +724,8 @@ window.__ModuleLoader__.load({
               h('span', null, `实际 ${fmtMoney(wf.actualCny)} · 原本可能 ${fmtMoney(wf.baselineCny)}`),
               h('span', null, `已装插件 ${data.auto?.enabled === false ? '自动已暂停' : '自动优化运行中'}`))) : null,
           data.auto ? h('div', { style: { ...S.itemNote, lineHeight: 1.5 } },
-            `自动已拦截 ${fmtInt(data.auto.totals?.guardBlocks || 0)} 次 · 减少费用约 ${fmtMoney(data.auto.totals?.guardSavedCny || 0)}；已修剪 ${fmtInt(data.auto.totals?.pruneRuns || 0)} 次 · 自动压缩 ${fmtInt(data.auto.totals?.compactOk || 0)} 次。完整设置请在「DSH Cost Guard」页签右上角打开。`) : null,
-          h('div', { style: S.formula }, '只读本地估算（cost-meter 按步骤明细）；不修改会话内容。')
+            `自动已拦截 ${fmtInt(data.auto.totals?.guardBlocks || 0)} 次 · 减少费用约 ${fmtMoney(data.auto.totals?.guardSavedCny || 0)}；已修剪 ${fmtInt(data.auto.totals?.pruneRuns || 0)} 次 · 自动压缩 ${fmtInt(data.auto.totals?.compactOk || 0)} 次。完整设置请在「DSH Cost Radar」页签右上角打开。`) : null,
+          h('div', { style: S.formula }, '只读本地估算（插件按 DSH 会话日志自算）；不修改会话内容。')
         ) : null)
     }
 
@@ -754,7 +746,7 @@ window.__ModuleLoader__.load({
       const children = []
       children.push(h('div', { style: S.header, key: 'hd' },
         h('div', { style: S.titleWrap },
-          h('h2', { style: S.title }, 'DSH Cost Guard · 实时费用、费用瀑布与自动优化'),
+          h('h2', { style: S.title }, 'DSH Cost Radar · 实时费用、费用瀑布与自动优化'),
           h('div', { style: S.sub }, `本对话 · ${sessionId || '（未选择会话）'}`)),
         h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
           h('button', { type: 'button', style: S.button, onClick: () => exportReport(data, sessionId), disabled: !data, title: '导出本会话完整费用报表（JSON）' }, '导出报表'),
@@ -778,7 +770,7 @@ window.__ModuleLoader__.load({
         const turnOpen = !!live.turnOpen
         const turnNo = live.turn?.number ?? live.lastTurn
 
-        children.push(h('div', { style: S.note, key: 'note' }, '数字实时取自 cost-meter 的费用明细：本轮消耗在思考中每完成一次调用就计入，上下文占用按 DSH 口径。费用瀑布只统计插件实际优化（billion-context 上下文压缩、dsh-batch-tool-calls 批量工具调用、@scales-l/dsh-cost-guard 自动修剪/压缩/拦截无效调用），不把平台自动的缓存命中、峰谷价差算成优化收益；Codex 原生调用已作为独立类别并入本会话与今日构成。金额均为本地估算，带「预计」的是假设性对照，不是账单。'))
+        children.push(h('div', { style: S.note, key: 'note' }, '数字由插件根据 DSH 会话日志和价格表自行计算，不依赖 cost-meter 的账本或接口：本轮消耗在思考中每完成一次调用就计入，上下文占用按 DSH 口径。费用瀑布只统计插件实际优化（billion-context 上下文压缩、dsh-batch-tool-calls 批量工具调用、dsh-cost-radar 自动修剪/压缩/拦截无效调用），不把平台自动的缓存命中、峰谷价差算成优化收益；Codex 原生调用已作为独立类别并入本会话与今日构成。金额均为本地估算，带「预计」的是假设性对照口径，不是账单。'))
 
         children.push(h('div', { style: S.cards, key: 'cards' },
           h(Card, {
@@ -804,9 +796,9 @@ window.__ModuleLoader__.load({
                   totalCny: live.turn.costCny,
                   categories: live.turn.categories,
                   empty: turnOpen ? '思考中：本轮还没有已计费的调用，完成后会自动入账。' : '当前空闲，最近一轮还没有已计费的调用。',
-                  hint: live.hint || '本轮消耗来自 cost-meter 的按步骤费用明细（只算已记账调用）；流式生成中的当前调用完成后才计入。',
+                  hint: live.hint || '本轮消耗来自插件自算的会话日志账单（只算已落账调用）；流式生成中的当前调用完成后才计入。',
                 })
-              : h('div', { style: S.empty, key: 'turnBars' }, '实时费用明细暂不可用（cost-meter 的轨迹接口没有返回数据）。'),
+              : h('div', { style: S.empty, key: 'turnBars' }, '实时费用明细暂不可用（还没有读取到本会话的对话日志）。'),
             (() => {
               const merged = mergeCodexCats(live.available ? live.session.categories : [], cx.matched ? cx.total.costCny : 0, { codexCalls: cx.total?.calls || 0 })
               const sessSub = live.available ? `${fmtInt(live.session.totalCalls)} 次 DSH 调用 · ${fmtInt(live.session.totalSteps)} 步` : 'DSH 轨迹不可用'
@@ -818,7 +810,7 @@ window.__ModuleLoader__.load({
                     totalCny: merged.total,
                     categories: merged.list,
                     empty: '本会话还没有已计费的调用。',
-                    hint: `DSH 部分与 cost-meter「费用」页签「费用类型构成」同一口径、同一数据源；Codex 部分来自 codex-cost-bridge 的会话归因（共 ${fmtInt(cx.total?.calls || 0)} 批）。`,
+                    hint: `DSH 部分由插件按会话日志和同一份价格表自算（与 cost-meter「费用」页签口径对齐）；Codex 部分来自 codex-cost-bridge 的会话归因（共 ${fmtInt(cx.total?.calls || 0)} 批）。`,
                   })
                 : h(FeeBars, { key: 'sessionBars', title: '本会话费用构成（含 Codex）', sub: sessSub, totalCny: 0, categories: [], empty: '本会话还没有已计费的调用。', hint: 'DSH 与 Codex 都没有已记账的调用。' })
             })(),
@@ -844,7 +836,7 @@ window.__ModuleLoader__.load({
             const restDsh = Math.max(0, (Number(data.today.dshCny) || 0) - listedDsh)
             if (restDsh > 1e-6) todayParts.push({ label: '其他 DSH 会话', costCny: restDsh, tag: 'DSH' })
             if ((Number(data.today.codexCny) || 0) > 1e-6) todayParts.push({ label: 'Codex 原生调用（今日全部会话）', costCny: Number(data.today.codexCny) || 0, tag: 'Codex', _codex: true })
-            return h(ShareBars, { title: '今日花费分布', sub: `DSH ${fmtMoney(data.today.dshCny)} + Codex ${fmtMoney(data.today.codexCny)}`, totalCny: data.today.totalCny, parts: todayParts, empty: '今天还没有花费记录。', hint: 'DSH 各会话来自 cost-meter 账本（今日全部会话，前 6 名单列，其余合并）；Codex 来自 codex-cost-bridge 的今日外部用量（按本地日期拆分）。' })
+            return h(ShareBars, { title: '今日花费分布', sub: `DSH ${fmtMoney(data.today.dshCny)} + Codex ${fmtMoney(data.today.codexCny)}`, totalCny: data.today.totalCny, parts: todayParts, empty: '今天还没有花费记录。', hint: 'DSH 各会话由插件按 DSH 会话日志自算（今日全部会话，前 6 名单列，其余合并）；Codex 来自 codex-cost-bridge 的今日外部用量（按本地日期拆分）。' })
           })()))
 
         // ---- 手动项：短期机会 + 长期假设（归为一类） ----
@@ -874,7 +866,7 @@ window.__ModuleLoader__.load({
                         h('span', { style: { ...S.hbarName, color: C.secondary, fontSize: '11.5px' } }, r.date.slice(5)),
                         h('div', { style: S.hbarTrack }, h('div', { style: { ...S.hbarFill, width: `${Math.max(1.5, ((Number(r.costCny) || 0) / maxDay) * 100)}%`, background: C.codex } })),
                         h('span', { style: S.hbarRight }, `${fmtCxMoney(r.costCny)} · ${fmtInt(r.calls)} 批 · ${fmtTok(r.tokens)} tok`)))),
-                      h('div', { style: S.formula }, `费用为估算，按 cost-meter 当前价格表与峰谷规则换算（1 USD = ${data.display.rate} ${data.display.currency}）${cx.updatedAt ? ` · 桥接最近同步 ${new Date(cx.updatedAt).toLocaleString()}` : ''}`))
+                      h('div', { style: S.formula }, `费用为估算，按插件内置或同步的价格表与峰谷规则换算（1 USD = ${data.display.rate} ${data.display.currency}）${cx.updatedAt ? ` · 桥接最近同步 ${new Date(cx.updatedAt).toLocaleString()}` : ''}`))
                   })() : null)))
         }
 
@@ -919,7 +911,7 @@ window.__ModuleLoader__.load({
         try { stamp = new Date(data.generatedAt).toLocaleTimeString() } catch { stamp = '' }
         children.push(h('div', { style: S.footer, key: 'ft' }, `更新于 ${stamp} · 空闲每 ${POLL_MS / 1000} 秒 / 思考中每 ${POLL_OPEN_MS / 1000} 秒自动刷新 · ${data.basisNote}`))
       } else if (!error) {
-        children.push(h('div', { style: S.empty, key: 'loading' }, '正在读取账本、费用明细与会话投影…'))
+        children.push(h('div', { style: S.empty, key: 'loading' }, '正在统计会话日志、费用明细与会话投影…'))
       }
 
       return h('div', { style: S.panel, 'data-dsh-cost-guard': '1' }, ...children)
@@ -927,7 +919,7 @@ window.__ModuleLoader__.load({
 
     return {
       inject: ['slots'],
-      __test: { callColor, leafKeyOfClient, bucketColor, Donut, roundPartSlices },
+      __test: { callColor, leafKeyOfClient, bucketColor, stepColor, stepChartSlices, Donut, roundPartSlices, fmtRoundMoney, fmtCxMoney },
       apply(ctx) {
         try {
           ctx.slots.inject('conversation.view', () =>

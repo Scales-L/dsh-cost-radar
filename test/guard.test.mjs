@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
+import zlib from 'node:zlib'
 import { buildLive, buildReport, buildWaterfall, classifyTask, collectSessions, exchangeRateOf, leafKeyOf, localDayKey, peakStatus, predict, quantile, readProjections, stepCategoryLabel, summarizeParts } from '../lib/guard.js'
 import { createReportHandler, fetchSessionTrajectory, REPORT_ROUTE, SETTINGS_ROUTE, normalizeSettings, createSettingsHandler, createToolGuard, setupPromptReview } from '../index.js'
 import { createAutoBook, estimateTokens, recordAuto, summarizeAuto } from '../lib/auto.js'
+import { defaultPricing, loadSelfPricing, parseSessionEvents, quoteUsage } from '../lib/selfcost.js'
 
 let passed = 0
 const tests = []
@@ -90,7 +92,7 @@ test('predict falls back to all history when type peers < 2 and never predicts b
 })
 
 test('buildReport async: expected optimization ledger values', async () => {
-  const profileDeps = { 'billion-context': '1', 'dsh-batch-tool-calls': '1', '@scales-l/dsh-cost-guard': '1', 'cc-safety-net': '1', 'dsh-tool-budget': '1', 'some-ui-plugin': '1' }
+  const profileDeps = { 'billion-context': '1', 'dsh-batch-tool-calls': '1', 'dsh-cost-radar': '1', 'cc-safety-net': '1', 'dsh-tool-budget': '1', 'some-ui-plugin': '1' }
   const r = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, profileDeps } })
   assert.equal(r.ok, true)
   assert.ok(Math.abs(r.today.totalCny - 12.9) < 1e-9)
@@ -153,7 +155,7 @@ test('buildReport async: expected optimization ledger values', async () => {
   assert.ok(byOwner['dsh-batch-tool-calls（批量工具调用）'])
   assert.ok(Math.abs(byOwner['dsh-batch-tool-calls（批量工具调用）'].savedCny - 1.58) < 1e-9)
   assert.ok(!byOwner['DeepSeek 自动上下文缓存（平台）'])
-  assert.ok(byOwner['@scales-l/dsh-cost-guard（本插件，自动）'])
+  assert.ok(byOwner['dsh-cost-radar（本插件，自动）'])
   assert.ok(byOwner['codex-cost-bridge（归因桥接，自动）']?.support)
   // plugin audit: quantified savings per plugin + qualitative notes for other installed plugins
   const pa = Object.fromEntries(r.pluginAudit.items.map((p) => [p.name, p]))
@@ -162,7 +164,7 @@ test('buildReport async: expected optimization ledger values', async () => {
   assert.ok(Math.abs(pa['billion-context'].savedTodayCny - 1.32 * shareA) < 1e-9)
   assert.equal(pa['dsh-batch-tool-calls'].status, 'quantified')
   assert.ok(Math.abs(pa['dsh-batch-tool-calls'].savedTodayCny - 0.4) < 1e-9)
-  assert.equal(pa['@scales-l/dsh-cost-guard'].status, 'quantified')
+  assert.equal(pa['dsh-cost-radar'].status, 'quantified')
   assert.equal(pa['cc-safety-net'].status, 'support')
   assert.equal(pa['dsh-tool-budget'].status, 'indirect')
   assert.equal(r.pluginAudit.otherCount, 0)
@@ -437,14 +439,14 @@ test('autoBook wiring: pruned tool results become a quantified prune item (sessi
   // 50,000 tokens × ¥0.02/M = ¥0.001
   assert.ok(Math.abs(sByKey.prune.savedCny - 0.001) < 1e-12)
   assert.ok(Math.abs(dByKey.prune.savedCny - 0.001) < 1e-12)
-  assert.equal(sByKey.prune.owner, '@scales-l/dsh-cost-guard（自动修剪工具结果）')
+  assert.equal(sByKey.prune.owner, 'dsh-cost-radar（自动修剪工具结果）')
   assert.deepEqual(r.waterfalls.session.steps.map((s) => s.key), ['compress', 'batch', 'prune'])
   assert.deepEqual(r.waterfalls.day.steps.map((s) => s.key), ['compress', 'batch', 'prune'])
   const pa = Object.fromEntries(r.pluginAudit.items.map((p) => [p.name, p]))
-  assert.ok(Math.abs(pa['@scales-l/dsh-cost-guard'].savedTodayCny - 0.001) < 1e-12)
+  assert.ok(Math.abs(pa['dsh-cost-radar'].savedTodayCny - 0.001) < 1e-12)
   // with an empty injected profileDeps, only the canonical scoped self package is listed (always present)
   const rEmpty = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, autoBook, profileDeps: {} } })
-  assert.deepEqual(rEmpty.pluginAudit.items.map((p) => p.name), ['@scales-l/dsh-cost-guard'])
+  assert.deepEqual(rEmpty.pluginAudit.items.map((p) => p.name), ['dsh-cost-radar'])
 })
 
 test('long session split estimate: multi-day sessions vs single-day median (hypothetical)', async () => {
@@ -526,18 +528,29 @@ test('fetchSessionTrajectory: full detail (keeps step parts + call leaves), tail
   assert.equal(await fetchSessionTrajectory(null, 'x'), null)
 })
 
-test('HTTP handler: owner ok / non-owner 403 / bad id 400 / POST 405', async () => {
-  const handler = createReportHandler({ dshHome: 'C:/nonexistent', cache: { projections: new Map() } })
-  // Use dependency-free happy path by pointing dshHome at a temp dir with files
+test('HTTP handler: self-calculated report without cost-meter, owner auth and methods', async () => {
   const fs = await import('node:fs/promises')
   const os = await import('node:os')
   const path = await import('node:path')
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'guard-test-'))
-  await fs.mkdir(path.join(tmp, 'storages', 'cost-meter'), { recursive: true })
-  await fs.writeFile(path.join(tmp, 'storages', 'cost-meter', 'ledger.json'), JSON.stringify(ledger))
-  let seenQuery = null
-  const fakeMeter = { async getSessionTrajectory(q) { seenQuery = q; return trajectory } }
-  const h2 = createReportHandler({ dshHome: tmp, costMeter: fakeMeter })
+  const now = Date.now()
+  const usage = { inputTokens: 1000000, outputTokens: 1000000, cacheReadTokens: 1000000, cacheWriteTokens: 0, reasoningTokens: 0 }
+  const lines = [
+    { type: 'session', id: 'a', createdAt: now - 10000, time: now - 10000, isSeeded: false },
+    { type: 'session/title', time: now - 9000, data: { title: '自算测试' } },
+    { type: 'assistant/message', time: now - 5000, data: { turn: 1, step: 1, message: { source: { provider: 'test-provider', model: 'test-model' } }, usage } },
+    { type: 'assistant/message', time: now - 1000, data: { turn: 2, step: 1, message: { source: { provider: 'test-provider', model: 'test-model' } }, usage } },
+  ].map((e) => JSON.stringify(e)).join('\n')
+  const sessionDir = path.join(tmp, 'sessions', 'ws', 'session-a')
+  await fs.mkdir(sessionDir, { recursive: true })
+  await fs.writeFile(path.join(sessionDir, 'session.v4.jsonl.zstd'), zlib.zstdCompressSync(Buffer.from(lines + '\n')))
+  await fs.mkdir(path.join(tmp, 'storages', 'dsh-cost-guard'), { recursive: true })
+  await fs.writeFile(path.join(tmp, 'storages', 'dsh-cost-guard', 'pricing.json'), JSON.stringify({
+    currency: 'CNY', symbol: '¥', exchangeRate: 7, peakEnabled: false,
+    prices: { models: { 'test-model': { cacheHit: 0.1, cacheMiss: 1, output: 2, cacheWrite: 1, reasoning: 0 } } },
+  }))
+  assert.equal(await fs.stat(path.join(tmp, 'storages', 'cost-meter', 'ledger.json')).then(() => true, () => false), false, 'test home must not contain a cost-meter ledger')
+  const h2 = createReportHandler({ dshHome: tmp, cache: { projections: new Map() } })
   const call = async (url, method = 'GET', peer = { principal: { kind: 'owner' } }) => {
     const res = { status: 0, headers: {}, body: '', writeHead(s, h) { this.status = s; this.headers = h }, end(b) { if (b) this.body += b } }
     await h2({ method, url }, res, peer)
@@ -547,11 +560,12 @@ test('HTTP handler: owner ok / non-owner 403 / bad id 400 / POST 405', async () 
   assert.equal(ok.status, 200)
   assert.equal(ok.json.ok, true)
   assert.equal(JSON.stringify(ok.json).includes('items'), true)
-  assert.equal(seenQuery.sessionId, 'session-a')
-  assert.equal(seenQuery.detail, 'full')
-  assert.equal(seenQuery.displayCurrency, 'CNY')
   assert.equal(ok.json.live.available, true)
-  assert.ok(Math.abs(ok.json.live.session.costCny - 1.5 * 6.5) < 1e-9, 'report handler converts trajectory USD to CNY')
+  // $0.1 cacheRead + $1 input + $2 output = $3.1 per call × 7 CNY/USD = ¥21.7.
+  assert.ok(Math.abs(ok.json.live.session.costCny - 43.4) < 1e-6, 'live.session is self-calculated in CNY without cost-meter')
+  assert.ok(Math.abs(ok.json.live.turn.costCny - 21.7) < 1e-6, 'the last turn contains only its own step')
+  assert.equal(ok.json.live.turn.steps, 1)
+  assert.ok(Math.abs(ok.json.today.dshCny - 43.4) < 1e-6, 'today comes from the same self-calculated ledger')
   assert.ok(Math.abs(ok.json.waterfall.actualCny - ok.json.today.totalCny) < 1e-9)
   assert.equal((await call(REPORT_ROUTE + '?id=session-a', 'GET', { principal: { kind: 'guest' } })).status, 403)
   assert.equal((await call(REPORT_ROUTE + '?id=bad%20id')).status, 400)
@@ -784,7 +798,7 @@ test('0.6 analyzer: classify unknown plugins by text, never quantify unknown sav
     assert.equal(by[n].savedTodayCny, 0)
   }
   assert.ok(Math.abs(by['billion-context'].savedTodayCny - 0.2) < 1e-9)
-  assert.equal(by['@scales-l/dsh-cost-guard'].status, 'quantified')
+  assert.equal(by['dsh-cost-radar'].status, 'quantified')
   assert.equal(res.items.length, 6)
 })
 
@@ -793,7 +807,7 @@ test('0.6 client wiring: right sidebar, folds, settings, step donut, opportuniti
   const path = await import('node:path')
   const here = path.dirname(fileURLToPath(import.meta.url))
   const clientSrc = fs.readFileSync(path.join(here, '..', 'client.js'), 'utf8')
-  for (const text of ['sidebarRightTabs', 'sidebar.right.pane.tab', 'sidebar.right.pane.tab.title', "id: '@scales-l/dsh-cost-guard'", "SIDEBAR_ID = 'dsh-cost-guard'", 'StepSpend', 'SettingsPanel', '/cost-guard/settings', 'function Fold', '收起设置', '手动项（需你配合，全部归在这里）']) {
+  for (const text of ['sidebarRightTabs', 'sidebar.right.pane.tab', 'sidebar.right.pane.tab.title', "id: 'dsh-cost-radar'", "SIDEBAR_ID = 'dsh-cost-guard'", 'StepSpend', 'SettingsPanel', '/cost-guard/settings', 'function Fold', '收起设置', '手动项（需你配合，全部归在这里）']) {
     assert.ok(clientSrc.includes(text), 'client missing ' + text)
   }
   assert.ok(!clientSrc.includes('说人话'))
@@ -863,7 +877,10 @@ test('0.9 whole-round billing buckets: summarizeParts merges by bucket and turn.
   const live = buildLive({ cost: 0.88, totalSteps: 39, totalCalls: 39, operationGroups: [{ kind: 'model', tools: ['pwsh'], cost: 0.38, calls: 38, steps: 38 }, { kind: 'model', tools: [], cost: 0.5, calls: 1, steps: 1 }], steps }, { turnOpen: true, lastTurnHint: 5 })
   assert.equal(live.turn.number, 5)
   assert.equal(live.turn.steps, 38)
-  assert.equal(live.turn.stepList.length, 36, 'step rows stay capped at 36')
+  assert.equal(live.turn.stepList.length, 38, 'every step of the round is kept for the per-step donut')
+  assert.equal(live.turn.stepList[0].step, 38)
+  assert.equal(live.turn.stepList[37].step, 1)
+  assert.ok(Math.abs(live.turn.stepList.reduce((n, s) => n + s.costCny, 0) - live.turn.costCny) < 1e-9, 'per-step slices sum to the round total')
   assert.ok(Math.abs(live.turn.costCny - 0.38) < 1e-9)
   assert.ok(Math.abs(live.turn.partsCny - 0.38) < 1e-9)
   const tp = Object.fromEntries(live.turn.parts.map((p) => [p.bucket, p]))
@@ -939,34 +956,133 @@ test('0.9 sidebar dual donut: every-round bucket slices merge, keep bucket color
   assert.ok(other, 'rounding / missing step details are absorbed into one residual slice')
   assert.ok(Math.abs(other.value - 0.11) < 1e-9)
   assert.ok(Math.abs(withResidual.parts.reduce((n, p) => n + p.value, 0) - 0.31) < 1e-9)
-  for (const text of ["data-round-pie': '1'", 'roundPie: true', 'roundPartSlices(rawParts, total)', '__test: { callColor, leafKeyOfClient, bucketColor, Donut, roundPartSlices }']) {
+  for (const text of ["data-round-pie': '1'", 'roundPie: true', 'roundPartSlices(rawParts, total)', 'stepChartSlices', 'fmtRoundMoney', 'fmtCxMoney']) {
     assert.ok(clientSrc.includes(text), 'client missing ' + text)
   }
 })
 
-test('0.9 package rename: scoped package/bundle/client ids with legacy profile dependency canonicalized', async () => {
+test('0.10 sidebar top donut: one slice per executed step (no call-type merge); bottom bucket donut stays; totals formatting', async () => {
+  const fs = await import('node:fs')
+  const vm = await import('node:vm')
+  const path = await import('node:path')
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const clientSrc = fs.readFileSync(path.join(here, '..', 'client.js'), 'utf8')
+  const ReactStub = { createElement() { return null }, useEffect() {}, useState(v) { return [v, () => {}] }, useRef(v) { return { current: v } } }
+  const sandbox = { window: { __ModuleLoader__: { load(d) { sandbox.__def = d } }, addEventListener() {}, dispatchEvent() {} }, console, setTimeout, clearTimeout }
+  vm.runInNewContext(clientSrc, sandbox)
+  const plugin = sandbox.__def.factory((id) => (id === 'react' ? ReactStub : {}))
+  const { stepChartSlices, stepColor, fmtRoundMoney, fmtCxMoney } = plugin.__test
+  const steps = [
+    { turn: 17, step: 17, kind: 'model', tools: ['read'], label: '读取文件', costCny: 0.02, calls: 1 },
+    { turn: 17, step: 16, kind: 'model', tools: ['read'], label: '读取文件', costCny: 0.03, calls: 1 },
+    { turn: 17, step: 15, kind: 'model', tools: ['pwsh'], label: 'PowerShell 执行', costCny: 0.05, calls: 1 },
+  ]
+  const slices = stepChartSlices(steps)
+  assert.equal(slices.length, 3, 'two same-type read steps stay two separate slices')
+  assert.deepEqual(slices.map((s) => s.step), [17, 16, 15], 'newest executed step first')
+  assert.deepEqual(slices.map((s) => s.value), [0.02, 0.03, 0.05])
+  assert.equal(new Set(slices.map((s) => s.color)).size, 3)
+  assert.equal(slices[0].color, stepColor(steps[0]))
+  assert.ok(slices[0].label.includes('第 17 步') && slices[0].label.includes('读取文件'))
+  const grown = stepChartSlices([{ turn: 17, step: 18, kind: 'model', tools: ['cua'], label: '电脑操作', costCny: 0.01, calls: 1 }, ...steps])
+  assert.equal(grown.find((s) => s.step === 17).color, slices[0].color, 'a step keeps its color when later steps are appended')
+  assert.equal(stepChartSlices([{ turn: 17, step: 18, kind: 'model', tools: [], label: '模型回复', costCny: 0 }]).length, 0, 'zero-cost steps are not charted')
+  assert.equal(fmtRoundMoney(0.006027), '¥0.006')
+  assert.equal(fmtRoundMoney(0.004204), '¥0.0042')
+  assert.equal(fmtRoundMoney(0.2049), '¥0.2049')
+  assert.equal(fmtCxMoney(0.004204), '¥0.004204')
+  assert.equal(fmtCxMoney(0.000904674), '¥0.000905')
+  for (const text of ['stepChartSlices(steps)', '每步单独计费，按最近执行倒序', '每个已计费步骤一片', 'roundPartSlices(rawParts, total)']) {
+    assert.ok(clientSrc.includes(text), 'client missing ' + text)
+  }
+  assert.ok(!clientSrc.includes('按「不同调用」汇总本轮费用'), 'old call-type aggregate hint is gone')
+})
+
+test('0.10 package rename: unscoped dsh-cost-radar in package/bundle/client/locale with both legacy profile dependencies canonicalized', async () => {
   const fs = await import('node:fs')
   const path = await import('node:path')
   const here = path.dirname(fileURLToPath(import.meta.url))
   const pkg = JSON.parse(fs.readFileSync(path.join(here, '..', 'package.json'), 'utf8'))
-  assert.equal(pkg.name, '@scales-l/dsh-cost-guard')
+  assert.equal(pkg.name, 'dsh-cost-radar')
+  assert.equal(pkg.version, '0.10.0')
+  assert.ok(pkg.homepage.includes('github.com/Scales-L/dsh-cost-radar'))
+  assert.ok(pkg.repository.url.includes('github.com/Scales-L/dsh-cost-radar.git'))
   const patch = fs.readFileSync(path.join(here, '..', 'cordis.patch.yml'), 'utf8')
   assert.ok(patch.includes('- id: dsh-cost-guard'))
-  assert.ok(patch.includes("name: '@scales-l/dsh-cost-guard'"))
+  assert.ok(patch.includes("name: 'dsh-cost-radar'"))
   const clientSrc = fs.readFileSync(path.join(here, '..', 'client.js'), 'utf8')
-  assert.ok(clientSrc.includes("id: '@scales-l/dsh-cost-guard'"))
+  assert.ok(clientSrc.includes("id: 'dsh-cost-radar'"))
   assert.ok(clientSrc.includes("window.dispatchEvent(new Event('dsh-cost-guard:ready'))"), 'bridge protocol event id stays compatible')
+  assert.ok(clientSrc.includes('DSH Cost Radar · 实时费用、费用瀑布与自动优化'))
+  assert.ok(!clientSrc.includes('DSH Cost Guard'))
+  const zh = fs.readFileSync(path.join(here, '..', 'locale', 'zh.json'), 'utf8')
+  const en = fs.readFileSync(path.join(here, '..', 'locale', 'en.json'), 'utf8')
+  assert.ok(zh.includes('"title":"DSH Cost Radar"'))
+  assert.ok(en.includes('"title":"Cost Radar"'))
 
   const legacy = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, profileDeps: { 'dsh-cost-guard': '1' } } })
   const legacyBy = Object.fromEntries(legacy.pluginAudit.items.map((p) => [p.name, p]))
-  assert.ok(legacyBy['@scales-l/dsh-cost-guard'], 'legacy unscoped dependency maps to the scoped self entry')
+  assert.ok(legacyBy['dsh-cost-radar'], 'legacy unscoped dependency maps to the new self entry')
   assert.ok(!legacyBy['dsh-cost-guard'], 'legacy self entry is not duplicated')
-  assert.equal(legacyBy['@scales-l/dsh-cost-guard'].status, 'quantified')
+  assert.equal(legacyBy['dsh-cost-radar'].status, 'quantified')
   assert.equal(legacy.pluginAudit.items.length, 1)
 
-  const both = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, profileDeps: { 'dsh-cost-guard': '1', '@scales-l/dsh-cost-guard': '1' } } })
-  assert.equal(both.pluginAudit.items.length, 1, 'scoped + legacy dependency is counted once')
-  assert.equal(both.pluginAudit.items[0].name, '@scales-l/dsh-cost-guard')
+  const scopedLegacy = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, profileDeps: { '@scales-l/dsh-cost-guard': '1' } } })
+  assert.equal(scopedLegacy.pluginAudit.items.length, 1)
+  assert.equal(scopedLegacy.pluginAudit.items[0].name, 'dsh-cost-radar')
+  assert.equal(scopedLegacy.pluginAudit.items[0].label, 'DSH Cost Radar')
+
+  const both = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, profileDeps: { 'dsh-cost-guard': '1', '@scales-l/dsh-cost-guard': '1', 'dsh-cost-radar': '1' } } })
+  assert.equal(both.pluginAudit.items.length, 1, 'new + both legacy dependencies are counted once')
+  assert.equal(both.pluginAudit.items[0].name, 'dsh-cost-radar')
+})
+
+test('0.10 self cost engine: peak/off-peak pricing, seeded-session filter, bundled price fallback and cache', async () => {
+  const fs = await import('node:fs/promises')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const builtin = defaultPricing()
+  assert.equal(builtin.currency, 'CNY')
+  assert.ok(builtin.exchangeRate > 1)
+  assert.ok(Object.keys(builtin.prices?.models || {}).length > 0, 'bundled price snapshot must contain models')
+  const cfg = {
+    currency: 'CNY', symbol: '¥', exchangeRate: 7, peakEnabled: true, peakEffectiveAt: '2020-01-01T00:00:00Z',
+    peakWindows: [{ start: 1, end: 4 }], peakHolidays: [],
+    prices: { models: { m: { cacheHit: 0.1, cacheMiss: 1, output: 2, cacheWrite: 1, offPeak: { cacheHit: 0.1, cacheMiss: 1, output: 2 }, peak: { cacheHit: 0.2, cacheMiss: 2, output: 4 } } } },
+  }
+  const usage = { inputTokens: 1000000, outputTokens: 1000000, cacheReadTokens: 1000000 }
+  const off = quoteUsage(cfg, 'p', 'm', usage, Date.UTC(2026, 0, 1, 5))
+  const peak = quoteUsage(cfg, 'p', 'm', usage, Date.UTC(2026, 0, 1, 2))
+  assert.ok(Math.abs(off.costUsd - 3.1) < 1e-9, 'off-peak: 0.1 + 1 + 2 USD')
+  assert.ok(Math.abs(peak.costUsd - 6.2) < 1e-9, 'peak doubles input/output/cache prices')
+  assert.deepEqual(off.rows.map((r) => r.bucket), ['cacheRead', 'input', 'output'])
+  assert.ok(off.priced && peak.priced)
+
+  const events = [
+    { type: 'session', id: 'abc', createdAt: 2000, time: 2000, isSeeded: true },
+    { type: 'assistant/message', time: 1000, data: { turn: 1, step: 1, message: { source: { provider: 'p', model: 'm' } }, usage } },
+    { type: 'assistant/message', time: 3000, data: { turn: 2, step: 1, message: { source: { provider: 'p', model: 'm' } }, usage } },
+  ].map((e) => JSON.stringify(e)).join('\n')
+  const seeded = parseSessionEvents(events, { sessionId: 'folder-alias' })
+  assert.equal(seeded.id, 'session-abc', 'session id keeps the session- prefix')
+  assert.equal(seeded.steps.length, 1, 'copied history before createdAt is excluded from a seeded session')
+  assert.equal(seeded.steps[0].turn, 2)
+  const plain = parseSessionEvents(events.replace('"isSeeded":true', '"isSeeded":false'), { sessionId: 'folder-alias' })
+  assert.equal(plain.steps.length, 2, 'normal sessions keep every assistant call')
+
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'guard-self-price-'))
+  const fallback = await loadSelfPricing(tmp, {})
+  assert.equal(fallback.exchangeRate, builtin.exchangeRate, 'without cost-meter or custom pricing the bundled snapshot is used')
+  assert.deepEqual(fallback.prices.models, builtin.prices.models)
+  await fs.mkdir(path.join(tmp, 'storages', 'dsh-cost-guard'), { recursive: true })
+  const custom = { currency: 'CNY', symbol: '¥', exchangeRate: 7.25, peakEnabled: false, prices: { models: { x: { cacheHit: 0.01, cacheMiss: 0.02, output: 0.03 } } } }
+  await fs.writeFile(path.join(tmp, 'storages', 'dsh-cost-guard', 'pricing.json'), JSON.stringify(custom))
+  const cache = {}
+  const loaded = await loadSelfPricing(tmp, cache)
+  assert.equal(loaded.exchangeRate, 7.25)
+  assert.ok(loaded.prices.models.x, 'custom pricing file takes precedence')
+  assert.equal(await loadSelfPricing(tmp, cache), loaded, 'unchanged pricing file is cached')
+  await fs.rm(tmp, { recursive: true, force: true })
 })
 
 for (const [name, fn] of tests) {

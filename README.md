@@ -1,8 +1,16 @@
-# @scales-l/dsh-cost-guard · DSH Cost Guard
+# dsh-cost-radar · DSH Cost Radar
 
-> DSH 插件（显示名 **DSH Cost Guard**，主面板页签「费用计算」，右侧栏页签「费用」）：实时读取 `dsh-cost-meter` 的费用明细，在「DSH Cost Guard」会话页签里用卡片与横向条形图显示**本轮与整场会话的实时费用构成**（工具类别已并入 Codex 原生调用），把「原本可能花多少 → 每个环节各减掉多少 → 实际花了多少」排成**本对话 / 整天两套费用瀑布**，并给出「可优化空间（机会）」「长期优化视角（30 天视角）」；同时插件会**自动执行安全的费用优化**（修剪超大工具结果、上下文压力过高时触发官方压缩、记录所用插件与次数）。只读本地数据，不写任何账本。
+> DSH 插件（显示名 **DSH Cost Radar**，主面板页签「费用计算」，右侧栏页签「费用」）：根据 DSH 会话日志与价格表**自行计算**实时费用，不依赖 `dsh-cost-meter`；在「DSH Cost Radar」会话页签里用卡片与横向条形图显示**本轮与整场会话的实时费用构成**（工具类别已并入 Codex 原生调用），把「原本可能花多少 → 每个环节各减掉多少 → 实际花了多少」排成**本对话 / 整天两套费用瀑布**，并给出「可优化空间（机会）」「长期优化视角（30 天视角）」；同时插件会**自动执行安全的费用优化**（修剪超大工具结果、上下文压力过高时触发官方压缩、记录所用插件与次数）。不读也不写任何账本。
 
-## 0.9.1 修复（实时费用与原生「本轮费用」同口径）
+## 0.10.0 新增（自算费用、脱离 cost-meter 依赖、正式更名）
+
+- **包名与名称**：npm 包名、GitHub 仓库、Cordis bundle 名称与客户端模块 id 统一为 `dsh-cost-radar`；Cordis 入口 id、host 导出名、路由 `/cost-guard/*`、事件 `dsh-cost-guard:*`、侧栏槽位/本地存储键与数据目录 `storages/dsh-cost-guard` 保持原值，避免破坏已有设置与页签位置；旧 profile 依赖（`@scales-l/dsh-cost-guard`、`dsh-cost-guard`）会在插件评估中归一为新名称，不重复计数。
+- **费用自算**：`lib/selfcost.js` 直接读取 `$DSH_HOME/sessions/**/session.v4.jsonl(.zstd)` 中 `assistant/message` 的 provider / model / usage，用内置价格快照 `lib/self-pricing.json` 或已同步的价格表按步骤、轮次、整场和本地自然日计费；活跃会话每次重新读取，其余会话按文件大小与修改时间增量缓存。seeded（分叉）会话只统计创建时间之后的调用，避免重复计入父会话历史。
+- **不依赖 cost-meter**：生产路径不再调用 `getSessionTrajectory`，不读取 `storages/cost-meter/ledger.json` 的费用数字；cost-meter 存在时只允许把它的价格与汇率配置同步为价格表，它缺失时自动使用内置快照，实时图表与报告仍然可用。自算与 cost-meter 已用本机真实会话核对：当前对话同口径差异约 0.1%；全站今日差异来自 cost-meter 另外计入的失败尝试 / 上下文压缩预检 / 独立桌宠会话，这些在 DSH 会话日志的 `assistant/message` 中不存在。
+- **右侧栏「费用」双环形图**：上方按已执行步骤单独计费（每步一片、同调用类型固定同色），下方汇总本轮全部已计费步骤的计费桶（输入 / 缓存读取 / 缓存写入 / 输出 / 推理）；两图及对话底部「本轮费用」均以人民币显示并保留同一轮次口径。
+- **测试**：新增自算价格器（峰谷与缓存）、seeded 会话过滤、无 cost-meter 的 HTTP 路由和自定义价格表缓存用例，`node test/guard.test.mjs` 共 **35** 项通过。
+
+## 0.9.1 修复（实时费用与原生「本轮费用」同口径，历史记录）
 
 - **问题**：`dsh-cost-meter` 的 `getSessionTrajectory` 返回的金额始终以美元为基准（即使请求 `displayCurrency:'CNY'`，其统计页也会在展示时再乘汇率）。此前右侧栏把该原始值直接标为 ¥，与主面板和对话原生底部的「本轮费用」相差约 6.66 倍（例如第 12 轮显示 ¥0.000905，原生底部为 ¥0.006）。
 - **修复**：`buildLive` 新增可选 `rate`，`buildReport` 传入 `exchangeRateOf(ledger)`；每步花费、上饼图分类、下饼图整轮计费桶和单步分桶均先按汇率换算为人民币，两饼图与步骤分项共用同一口径。`exchangeRateOf` 优先取账本 `fxRates.CNY`，并兼容账本展示币种为 USD 的情况。共享的 trajectory 快照不被修改，费用瀑布与优化核算不受影响。本轮总额与饼图中心金额改为按对话底部相同的精度显示（低于 ¥0.01 显示 3 位小数，其余显示 4 位小数），分项金额仍保留精确到 6 位的小额显示。
@@ -49,9 +57,9 @@
 
 ## 它做什么
 
-- **实时费用（来自 cost-meter 的 `costMeter.getSessionTrajectory`）**
+- **实时费用（插件自算，不依赖 cost-meter）**
   - **本轮消耗 · 思考中实时**：卡片显示「思考中 · 第 N 轮」或「空闲 · 第 N 轮」以及本轮已计费金额、调用次数、步数；下方横向条形图 + 图例按工具/类别（如「PowerShell 执行」「读取文件」「写入文件」「上下文压缩」「模型回复」「未归类调用」等；单个工具用中文名，多工具为「A + B」）拆出金额与占比。
-  - 是否「思考中」取自会话投影的 `approvalState.turnOpen`、`turnBoundary.lastTurn`；每完成一次计费调用，费用即进入本轮/本会话构成。流式生成中、尚未记账的那一次调用在完成后计入（这是 cost-meter 的记账时机，不是估算）。
+  - 是否「思考中」取自会话投影的 `approvalState.turnOpen`、`turnBoundary.lastTurn`；每完成一次计费调用，费用即进入本轮/本会话构成。流式生成中、尚未记账的那一次调用在完成后计入（按会话日志的 `assistant/message` 记账时机）。
   - **本会话费用构成（含 Codex）**：按 `operations`（没有时回退 `steps`）聚合整场会话的 DSH 工具类别（≤7 类，其余归入「其他 N 类」），并把 `codex-cost-bridge` 归因到本对话的 Codex 原生调用作为独立类别「Codex 原生调用」并入同一张图，显示总金额、每类费用与占比。
   - 思考中约每 5 秒、空闲时每 8 秒自动刷新；右上角「刷新」可手工触发。
 - **两套费用瀑布（0.5.0 起只统计插件实际优化；平台自动的缓存命中与峰谷价差不计入）**
@@ -86,16 +94,16 @@
   - 与 guard 同时启用时，`codex-cost-bridge` 独立的「Codex 用量」会话页签会自动收起，统一在这里查看（guard 加载时设置 `window.__DSH_COST_GUARD_ACTIVE__` 并广播 `dsh-cost-guard:ready`；bridge 1.2.2+ 据此不注册或撤回自己的视图；未装/未启用 guard 时 bridge 页签照常显示）。
 ## 安装与依赖
 
-- npm（推荐）：`npm install @scales-l/dsh-cost-guard`，或在 DSH 插件页填写 `@scales-l/dsh-cost-guard`。npm 上未加 scope 的同名包 `dsh-cost-guard` 由其他维护者发布，与本插件无关。
-- GitHub 仓库：<https://github.com/Scales-L/dsh-cost-guard>。可在 DSH 插件页粘贴仓库地址安装，或下载分发包 / 源码目录后用 `plugin_manager install_bundle` 安装。
-- 依赖：`dsh-cost-meter`（费用明细、账本与价格表）与 `codex-cost-bridge`（Codex 按会话归因与状态）；二者缺失时自动降级（实时构成显示不可用、Codex 区显示无可归因用量），不会报错。
+- npm（推荐）：`npm install dsh-cost-radar`，或在 DSH 插件页填写 `dsh-cost-radar`。
+- GitHub 仓库：<https://github.com/Scales-L/dsh-cost-radar>。可在 DSH 插件页粘贴仓库地址安装，或下载分发包 / 源码目录后用 `plugin_manager install_bundle` 安装。
+- 依赖：**没有必需的第三方插件依赖**。实时费用来自 DSH 会话日志和内置价格表；`dsh-codexserver-cost-bridge` 可选，用于把 Codex 原生用量并入本对话与今日构成（缺失时只少了 Codex 归因，不报错）。`dsh-cost-meter` 完全可选，只作为价格表/汇率同步来源，不参与费用数字计算。
 
 ## 口径与边界
 
-- 所有金额都是**本地估算**（cost-meter 价格表/汇率 × 用量），不是账单；带「预计」的瀑布项为假设对照或目标。
-- 实时构成来自 `getSessionTrajectory({ sessionId, detail:'map', basis:'total', displayCurrency:'CNY' })`，只含已记账的调用；「思考中」的快照存在数秒延迟。
-- 单位参考价默认按 DeepSeek-Flash 谷时价（¥1/M 未缓存输入、¥0.02/M 缓存读取、¥4/M 输出，峰时 ×2），可在 cost-meter 配置里改。
-- 只读 `ledger.json`、`state.json`、会话投影与 cost-meter 的服务接口；不写任何文件、不改 cost-meter / cost-bridge。
+- 所有金额都是**本地估算**（DSH 会话日志用量 × 插件价格表与汇率），不是账单；带「预计」的瀑布项为假设对照或目标。
+- 实时构成来自 DSH 会话日志 `assistant/message`（只含已完成调用），不依赖 cost-meter 的接口；「思考中」的快照在每次新调用落盘后更新。
+- 价格表快照默认取自当前 DSH 环境的 cost-meter 配置（2026-12-31 口径），写入 `lib/self-pricing.json`；cost-meter 存在时若其配置更新会自动同步价格与汇率，也可把自定义价格放到 `$DSH_HOME/storages/dsh-cost-guard/pricing.json`（优先）。内置默认按 DeepSeek-Flash 谷时/峰时与历史价、长上下文价分档。
+- 只读 DSH 会话日志、`state.json`（Codex 归因）、会话投影，以及可选的 cost-meter 价格表配置；不写任何账本或会话文件、不改 cost-meter / cost-bridge。
 - 自动优化通过 DSH 官方服务执行：`toolResultPruner`（会话投影的修剪记录由 DSH 写入）与 `compaction`（压缩结果由 DSH 写入会话历史）；本插件本身不直接改任何文件或账本。
 - 数据来自 host 路由 `GET /cost-guard/report?id=<sessionId>`（仅本机 owner 可访问）。
 
@@ -122,14 +130,15 @@
 
 ```powershell
 cd D:\deepseek插件\dsh-cost-guard
-node --check index.js; node --check client.js; node --check lib/guard.js; node --check lib/auto.js
+node --check index.js; node --check client.js; node --check lib/guard.js; node --check lib/auto.js; node --check lib/selfcost.js
 node test/guard.test.mjs
 ```
 
-测试覆盖（33 个）：任务分类、分位数、峰时判定、账本+桥接合并、双作用域优化项数值（sessionItems / dayItems，仅 compress/batch/prune/self）、插件费用评估（已量化/间接/支撑位/其他计数）、自动修剪记账接入瀑布、机会项（context/output/outputDay）、未知会话、上下文压力口径、回合开关/最后回合读取、`buildLive` 会话与当前轮类别聚合（本地化类别名）、实时轨迹 USD→CNY 换算（步/轮/分桶与 `buildReport` 自动应用账本汇率）、两套费用瀑布（本对话 / 整天）基线一致性与链条连续、长期视角（历史单日/多日会话、30 天外推、拆分假设）、HTTP 路由鉴权/方法校验与 trajectory 透传、`codex` 按会话汇总、guard 与 bridge 页签互斥接线、自动优化记录本的统计/汇总、报告携带自动优化快照与今日会话列表（用于构成图）、双环形图（每步调用固定分色、整轮计费桶汇总、超 36 步不截断、尾差归入「其他未细分」）、scoped 包名与旧 profile 依赖归一，以及客户端关键文案与不出现旧文案的静态检查。
+测试覆盖（35 个）：任务分类、分位数、峰时判定、账本+桥接合并、双作用域优化项数值（sessionItems / dayItems，仅 compress/batch/prune/self）、插件费用评估（已量化/间接/支撑位/其他计数）、自动修剪记账接入瀑布、机会项（context/output/outputDay）、未知会话、上下文压力口径、回合开关/最后回合读取、`buildLive` 会话与当前轮类别聚合（本地化类别名）、实时轨迹 USD→CNY 换算（步/轮/分桶与 `buildReport` 自动应用账本汇率）、两套费用瀑布（本对话 / 整天）基线一致性与链条连续、长期视角（历史单日/多日会话、30 天外推、拆分假设）、HTTP 路由鉴权/方法校验与无 cost-meter 的自算报告、自算价格器峰谷/分桶、seeded 会话过滤与价格表回退/缓存、`codex` 按会话汇总、guard 与 bridge 页签互斥接线、自动优化记录本的统计/汇总、报告携带自动优化快照与今日会话列表（用于构成图）、双环形图（每步调用固定分色、整轮计费桶汇总、超 36 步不截断、尾差归入「其他未细分」）、新包名与旧 profile 依赖归一，以及客户端关键文案与不出现旧文案的静态检查。
 
 ## 版本
 
+- **0.10.0**：插件正式更名为 `dsh-cost-radar` / DSH Cost Radar；主面板与右侧栏费用改为插件根据 DSH 会话日志自算，不再依赖 cost-meter 的账本或接口；右侧栏保留双环形图（上每步、下整轮计费桶），文案与包内文件同步更新。
 - **0.9.1**：修复右侧栏「费用」实时金额未换算为人民币的问题（`getSessionTrajectory` 的金额基准为美元）；`exchangeRateOf` 优先取 `fxRates.CNY`，`buildReport` → `buildLive` 对每步、分类与计费桶统一换算为 ¥。
 - **0.9.0**：npm 包名、Cordis bundle 名称与客户端模块 id 迁移为 `@scales-l/dsh-cost-guard`（入口/存储/事件 id 保留以兼容旧数据）；右侧栏「费用」面板改为双环形图：上图为每步花费（按调用类型固定分色），下图为本轮整轮计费桶构成（输入 / 缓存读取 / 缓存写入 / 输出 / 推理）；整轮类别与分桶由 host 全量汇总，不再随最近 36 步列表截断；单步饼图与列表保留。
 - **0.5.0**：只统计插件实际优化，不再把平台自动行为当优化收益——

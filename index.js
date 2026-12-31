@@ -1,10 +1,10 @@
 /**
- * @scales-l/dsh-cost-guard（Cordis plugin id: dsh-cost-guard） — Host side (v0.6).
+ * dsh-cost-radar（Cordis plugin id: dsh-cost-guard） — Host side (v0.6).
  *
  * 1) Report route: GET /cost-guard/report?id=<session> returns the live fee
  *    breakdown, waterfall savings ledger (only plugin-caused savings), manual
  *    opportunities, long-term view, installed-plugin analysis and the auto
- *    optimizer book for the "DSH Cost Guard" conversation tab and the right sidebar.
+ *    optimizer book for the "DSH Cost Radar" conversation tab and the right sidebar.
  * 2) Settings route: GET/POST /cost-guard/settings persists auto-optimizer
  *    switches under <dshHome>/storages/dsh-cost-guard/settings.json.
  * 3) Automatic optimizations while loaded (all reversible / conservative):
@@ -16,7 +16,8 @@
  *      read-only tools on the 2nd call, other tools on the 3rd call).
  *    Every automatic action is recorded in the auto book and shown in the UI.
  *
- * It never writes cost-meter ledgers, bridge state or session files.
+ * Costs are rebuilt from DSH's own session logs with the plugin's price table;
+ * it never writes cost-meter ledgers, bridge state or session files.
  */
 import os from 'node:os'
 import path from 'node:path'
@@ -40,7 +41,7 @@ const JSON_HEADERS = {
 
 const PROMPT_REVIEW_NAME = 'dsh-cost-guard:final-review'
 const PROMPT_REVIEW_TEXT = [
-  '【费用与效率守则 · 最终审查（@scales-l/dsh-cost-guard 自动注入）】',
+  '【费用与效率守则 · 最终审查（dsh-cost-radar 自动注入）】',
   '在开始动手前与给出最终答复前，各做一次快速检查：',
   '1. 先读任务单/关键文件再动手；能用一次检索或读取拿到的信息，不拆成多次同类调用。',
   '2. 同一工具、同一参数不要连续重复调用；上一次调用失败时不要原样重试——先读报错、缩小范围或换思路。',
@@ -113,11 +114,11 @@ export function createSettingsHandler({ settings, onApply, persist, logger } = {
       const patch = body && typeof body === 'object' ? body : {}
       const next = normalizeSettings(patch, settings)
       Object.assign(settings, next)
-      try { await onApply?.(next) } catch (error) { logger?.warn?.(`[dsh-cost-guard] apply settings failed: ${error?.message || error}`) }
+      try { await onApply?.(next) } catch (error) { logger?.warn?.(`[dsh-cost-radar] apply settings failed: ${error?.message || error}`) }
       let persisted = true
       try { await persist?.(next) } catch (error) {
         persisted = false
-        logger?.warn?.(`[dsh-cost-guard] persist settings failed: ${error?.message || error}`)
+        logger?.warn?.(`[dsh-cost-radar] persist settings failed: ${error?.message || error}`)
       }
       send(res, 200, { ok: true, settings: { ...settings }, persisted })
     } catch (error) {
@@ -172,7 +173,7 @@ export async function fetchSessionTrajectory(meter, sessionId) {
   return first
 }
 
-export function createReportHandler({ dshHome, options = {}, logger, cache, costMeter, autoBook, autoConfig, settings, shared } = {}) {
+export function createReportHandler({ dshHome, options = {}, logger, cache, autoBook, autoConfig, settings, shared } = {}) {
   const state = cache || { projections: new Map() }
   let memo = null
   return async function handleReport(req, res, peer) {
@@ -205,14 +206,7 @@ export function createReportHandler({ dshHome, options = {}, logger, cache, cost
       const now = Date.now()
       if (shared) shared.lastSessionId = id
       if (!memo || memo.id !== id || now - memo.at > 3000) {
-        let trajectory = null
-        try {
-          const meter = typeof costMeter === 'function' ? costMeter() : costMeter
-          trajectory = await fetchSessionTrajectory(meter, id)
-        } catch (error) {
-          logger?.warn?.(`[dsh-cost-guard] trajectory unavailable: ${error?.message || error}`)
-        }
-        const report = await buildReport({ dshHome, sessionId: id, nowMs: now, options, cache: state, deps: { ...(trajectory ? { trajectory } : {}), ...(autoBook ? { autoBook } : {}) } })
+        const report = await buildReport({ dshHome, sessionId: id, nowMs: now, options, cache: state, deps: { ...(autoBook ? { autoBook } : {}) } })
         memo = { id, at: now, report }
         try {
           const steps = Number(report.live?.session?.totalSteps) || 0
@@ -233,7 +227,7 @@ export function createReportHandler({ dshHome, options = {}, logger, cache, cost
       }
       send(res, 200, payload)
     } catch (error) {
-      logger?.warn?.(`[dsh-cost-guard] report failed: ${error?.message || error}`)
+      logger?.warn?.(`[dsh-cost-radar] report failed: ${error?.message || error}`)
       send(res, 500, { ok: false, error: error?.message || String(error) })
     }
   }
@@ -260,7 +254,7 @@ export function setupPromptReview(ctx, { getEnabled, logger } = {}) {
       }
       return true
     } catch (error) {
-      logger?.warn?.(`[dsh-cost-guard] prompt review section failed: ${error?.message || error}`)
+      logger?.warn?.(`[dsh-cost-radar] prompt review section failed: ${error?.message || error}`)
       return false
     }
   }
@@ -279,7 +273,7 @@ export function setupPromptReview(ctx, { getEnabled, logger } = {}) {
       scoped = ctx
       apply(getEnabled?.() !== false)
     }
-  } catch (error) { logger?.warn?.(`[dsh-cost-guard] prompt review setup failed: ${error?.message || error}`) }
+  } catch (error) { logger?.warn?.(`[dsh-cost-radar] prompt review setup failed: ${error?.message || error}`) }
   return { apply, name: PROMPT_REVIEW_NAME, get active() { return active }, text: PROMPT_REVIEW_TEXT }
 }
 
@@ -319,7 +313,7 @@ export function createToolGuard({ getSettings, logger, autoBook, estimateStepCny
         avoidedCny: cny,
       })
     } catch { /* ignore */ }
-    try { logger?.info?.(`[dsh-cost-guard] blocked ${name} in ${sid}: ${reason}`) } catch { /* ignore */ }
+    try { logger?.info?.(`[dsh-cost-radar] blocked ${name} in ${sid}: ${reason}`) } catch { /* ignore */ }
     return { kind: 'deny', reason }
   }
   const onPreTool = async (exec, next) => {
@@ -336,7 +330,7 @@ export function createToolGuard({ getSettings, logger, autoBook, estimateStepCny
         const cmd = args && typeof args === 'object' ? (args.command ?? args.cmd ?? args.script ?? args.input ?? '') : ''
         if (typeof cmd === 'string' && cmd.trim() === '') {
           const id = sid
-          return block(id, name, 1, '[DSH Cost Guard] 检测到空命令：它不会产生任何效果，已拦截。请给出实际命令，或直接跳过这一步。', `拦截了空白的 ${name} 调用`)
+          return block(id, name, 1, '[DSH Cost Radar] 检测到空命令：它不会产生任何效果，已拦截。请给出实际命令，或直接跳过这一步。', `拦截了空白的 ${name} 调用`)
         }
       }
       const key = `${name}:${stableStringify(args)}`
@@ -344,7 +338,7 @@ export function createToolGuard({ getSettings, logger, autoBook, estimateStepCny
       if (st.lastKey === key && st.streak >= limit && now - st.lastAt < 180000) {
         const nextCount = st.streak + 1
         return block(sid, name, nextCount,
-          `[DSH Cost Guard] 已拦截重复调用：${name} 以完全相同的参数连续执行了 ${st.streak} 次，结果不会变；再跑一次只会重复消耗。请换参数、换思路，或直接汇报已有结果。`,
+          `[DSH Cost Radar] 已拦截重复调用：${name} 以完全相同的参数连续执行了 ${st.streak} 次，结果不会变；再跑一次只会重复消耗。请换参数、换思路，或直接汇报已有结果。`,
           `拦截了 ${name} 的第 ${nextCount} 次连续相同参数调用（未执行）`)
       }
       if (st.lastKey === key) st.streak += 1
@@ -352,7 +346,7 @@ export function createToolGuard({ getSettings, logger, autoBook, estimateStepCny
       st.lastAt = now
       return next()
     } catch (error) {
-      logger?.warn?.(`[dsh-cost-guard] tool guard failed open: ${error?.message || error}`)
+      logger?.warn?.(`[dsh-cost-radar] tool guard failed open: ${error?.message || error}`)
       return next()
     }
   }
@@ -376,7 +370,7 @@ export function setupAutoOptimizer(ctx, { dshHome, logger, autoBook, autoConfig 
   const noteError = (id, kind, message) => {
     const text = String(message?.message || message || '').slice(0, 200)
     autoBook.lastError = `${kind}: ${text}`
-    try { logger?.warn?.(`[dsh-cost-guard] auto ${kind} skipped: ${text}`) } catch { /* ignore */ }
+    try { logger?.warn?.(`[dsh-cost-radar] auto ${kind} skipped: ${text}`) } catch { /* ignore */ }
   }
   const register = (payload) => {
     try {
@@ -570,13 +564,13 @@ export function apply(ctx, config = {}) {
   }
 
   let autoApi = null
-  try { autoApi = setupAutoOptimizer(ctx, { dshHome, logger, autoBook, autoConfig }) } catch (error) { logger.warn('[dsh-cost-guard] auto optimizer failed to start', error) }
+  try { autoApi = setupAutoOptimizer(ctx, { dshHome, logger, autoBook, autoConfig }) } catch (error) { logger.warn('[dsh-cost-radar] auto optimizer failed to start', error) }
 
   // final-review prompt section
   let promptReview = null
   try {
     promptReview = setupPromptReview(ctx, { getEnabled: () => !!(settings.autoOptimize && settings.autoPromptReview), logger })
-  } catch (error) { logger.warn('[dsh-cost-guard] prompt review failed to start', error) }
+  } catch (error) { logger.warn('[dsh-cost-radar] prompt review failed to start', error) }
   const syncPromptActive = () => { shared.promptActive = !!(promptReview && promptReview.active) }
   const promptTimer = setInterval(syncPromptActive, 2000)
   promptTimer.unref?.()
@@ -603,12 +597,9 @@ export function apply(ctx, config = {}) {
       }
     }
     autoBook.diag = { ...(autoBook.diag || {}), hasToolGuard: true, hasPromptReview: !!promptReview }
-  } catch (error) { logger.warn('[dsh-cost-guard] tool guard registration failed', error) }
+  } catch (error) { logger.warn('[dsh-cost-radar] tool guard registration failed', error) }
 
   let registered = false
-  const readCostMeter = () => {
-    try { return typeof ctx.get === 'function' ? ctx.get('costMeter') : undefined } catch { return undefined }
-  }
   try {
     if (typeof ctx.inject === 'function') {
       ctx.inject(['webServer'], (webCtx) => {
@@ -616,7 +607,7 @@ export function apply(ctx, config = {}) {
           webCtx.effect(
             () => webCtx.webServer.register({
               kind: 'exact', auth: 'required', path: REPORT_ROUTE,
-              handler: createReportHandler({ dshHome, options, logger, costMeter: readCostMeter, autoBook, autoConfig, settings, shared }),
+              handler: createReportHandler({ dshHome, options, logger, autoBook, autoConfig, settings, shared }),
             }),
             'dsh-cost-guard: report route',
           )
@@ -632,14 +623,14 @@ export function apply(ctx, config = {}) {
             'dsh-cost-guard: settings route',
           )
           registered = true
-          logger.info(`[dsh-cost-guard] ready: ${REPORT_ROUTE}, ${SETTINGS_ROUTE} (auto: ${settings.autoOptimize ? 'on' : 'off'})`)
+          logger.info(`[dsh-cost-radar] ready: ${REPORT_ROUTE}, ${SETTINGS_ROUTE} (auto: ${settings.autoOptimize ? 'on' : 'off'})`)
         } catch (error) {
-          logger.warn('[dsh-cost-guard] route registration failed', error)
+          logger.warn('[dsh-cost-radar] route registration failed', error)
         }
       })
     }
   } catch (error) {
-    logger.warn('[dsh-cost-guard] webServer injection failed', error)
+    logger.warn('[dsh-cost-radar] webServer injection failed', error)
   }
   return { registered, dshHome, auto: settings.autoOptimize, hasAutoApi: !!autoApi, settings }
 }
