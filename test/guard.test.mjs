@@ -1,0 +1,916 @@
+import assert from 'node:assert/strict'
+import { fileURLToPath } from 'node:url'
+import { buildLive, buildReport, buildWaterfall, classifyTask, collectSessions, leafKeyOf, localDayKey, peakStatus, predict, quantile, readProjections, stepCategoryLabel, summarizeParts } from '../lib/guard.js'
+import { createReportHandler, fetchSessionTrajectory, REPORT_ROUTE, SETTINGS_ROUTE, normalizeSettings, createSettingsHandler, createToolGuard, setupPromptReview } from '../index.js'
+import { createAutoBook, estimateTokens, recordAuto, summarizeAuto } from '../lib/auto.js'
+
+let passed = 0
+const tests = []
+const test = (name, fn) => { tests.push([name, fn]) }
+
+test('classifyTask: review/docs/rules/fix/feat/other', () => {
+  assert.equal(classifyTask('格域战线首席交接确认').key, 'review')
+  assert.equal(classifyTask('首席 · 格域战线总控').key, 'review')
+  assert.equal(classifyTask('更新 README 文档').key, 'docs')
+  assert.equal(classifyTask('格域战线规则与图鉴更新').key, 'rules')
+  assert.equal(classifyTask('修复沙盒模式误判已开局问题').key, 'fix')
+  assert.equal(classifyTask('v0.116 主实现接手').key, 'feat')
+  assert.equal(classifyTask('Codex 任务').key, 'other')
+  assert.equal(classifyTask('').key, 'other')
+})
+
+test('quantile interpolation', () => {
+  assert.equal(quantile([1, 2, 3, 4], 0.5), 2.5)
+  assert.equal(quantile([5], 0.75), 5)
+  assert.equal(quantile([], 0.5), 0)
+})
+
+test('peakStatus honours UTC windows + holidays', () => {
+  const cfg = { peakEnabled: true, peakEffectiveAt: '2020-01-01T00:00:00Z', peakWindows: [{ start: 1, end: 4 }, { start: 6, end: 10 }], peakHolidays: [] }
+  assert.equal(peakStatus(cfg, Date.UTC(2026, 11, 30, 13)).isPeak, false)
+  assert.equal(peakStatus(cfg, Date.UTC(2026, 11, 30, 2)).isPeak, true)
+  assert.equal(peakStatus(cfg, Date.UTC(2026, 11, 30, 10)).isPeak, false)
+  assert.equal(peakStatus({ ...cfg, peakHolidays: ['2026-12-30'] }, Date.UTC(2026, 11, 30, 2)).isPeak, false)
+  assert.equal(peakStatus({ ...cfg, peakEnabled: false }, Date.UTC(2026, 11, 30, 2)).isPeak, false)
+})
+
+const ledger = {
+  config: { currency: 'CNY', symbol: '¥', exchangeRate: 6.5, peakEnabled: true, peakEffectiveAt: '2020-01-01T00:00:00Z', peakWindows: [{ start: 1, end: 4 }, { start: 6, end: 10 }], peakHolidays: [] },
+  days: {
+    '2026-12-30': {
+      date: '2026-12-30', costCny: 9.0, calls: 60,
+      sessions: [
+        { id: 'session-a', title: '格域战线规则与图鉴更新', costCny: 2.0, calls: 10, input: 100000, output: 50000, cacheRead: 10000000, cacheWrite: 0, reasoning: 0, byProviderModel: { 'deepseek-account:deepseek-flash': {} } },
+        { id: 'session-lead', title: '格域战线首席交接确认', costCny: 6.0, calls: 50, input: 100000, output: 10000, cacheRead: 5000000, cacheWrite: 0, reasoning: 0, byProviderModel: { 'deepseek-account:deepseek-flash': {} } },
+      ],
+      attempts: { failed: { calls: 3, costCny: 0.3 } },
+    },
+    '2026-12-29': {
+      date: '2026-12-29', costCny: 4.0, calls: 20, attempts: {},
+      sessions: [{ id: 'session-b', title: '修复沙盒入口', costCny: 4.0, calls: 20, input: 200000, output: 60000, cacheRead: 20000000, cacheWrite: 0, reasoning: 0, byProviderModel: {} }],
+    },
+  },
+}
+const bridgeState = {
+  version: 2,
+  sessions: {
+    'session-a.json': { dshSessionId: 'session-a', model: 'deepseek-flash', days: { '2026-12-30': { input: 200000, cached: 40000000, output: 100000, reasoning: 40000, calls: 100, costUsd: 0.6 } } },
+    'session-c.json': { dshSessionId: 'session-c', model: 'deepseek-flash', days: { '2026-12-29': { input: 100000, cached: 10000000, output: 50000, reasoning: 10000, calls: 30, costUsd: 0.12 } } },
+  },
+}
+const nowMs = new Date(2026, 11, 30, 21, 0, 0).getTime()
+const projections = new Map([['session-a', { sessionId: 'session-a', contextUsed: 650000, contextRaw: 1250000, contextWindow: 1000000, turns: 5, turnSteps: [1, 2, 20, 20, 22], steps: 100, multiToolSteps: 12, avoidedSteps: 20 }]])
+
+test('collectSessions merges ledger + bridge by dshSessionId', () => {
+  const ss = collectSessions(ledger, bridgeState)
+  const a = ss.find((s) => s.id === 'session-a')
+  assert.ok(Math.abs(a.totalCostCny - 5.9) < 1e-9)
+  assert.equal(a.calls, 110)
+  assert.equal(a.totalCacheRead, 50000000)
+  assert.equal(a.codexCostCny, 3.9)
+  assert.equal(a.type.key, 'rules')
+  const c = ss.find((s) => s.id === 'session-c')
+  assert.ok(Math.abs(c.totalCostCny - 0.78) < 1e-9)
+  assert.equal(c.title, 'Codex 任务')
+  assert.equal(c.calls, 30)
+})
+
+test('predict falls back to all history when type peers < 2 and never predicts below spent', () => {
+  const ss = collectSessions(ledger, bridgeState)
+  const p = predict({ sessions: ss, sessionId: 'session-a', nowMs })
+  assert.equal(p.hasActive, true)
+  assert.equal(p.peersCount, 3)
+  assert.equal(p.predictedTotal, 5.9)
+  assert.ok(p.range[0] >= p.spentTotal && p.range[1] >= p.range[0])
+  assert.equal(p.status, 'over-p75')
+  const empty = predict({ sessions: ss, sessionId: 'session-new', nowMs })
+  assert.equal(empty.hasActive, false)
+  assert.equal(empty.spentTotal, 0)
+  assert.ok(empty.predictedTotal > 0)
+})
+
+test('buildReport async: expected optimization ledger values', async () => {
+  const profileDeps = { 'billion-context': '1', 'dsh-batch-tool-calls': '1', 'dsh-cost-guard': '1', 'cc-safety-net': '1', 'dsh-tool-budget': '1', 'some-ui-plugin': '1' }
+  const r = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, profileDeps } })
+  assert.equal(r.ok, true)
+  assert.ok(Math.abs(r.today.totalCny - 12.9) < 1e-9)
+  assert.ok(Math.abs(r.today.leadCny - 6.0) < 1e-9)
+  assert.ok(Math.abs(r.today.codexCny - 3.9) < 1e-9)
+  assert.ok(Math.abs(r.today.failedCny - 0.3) < 1e-9)
+  assert.ok(Math.abs(r.session.totalCny - 5.9) < 1e-9)
+  assert.equal(r.session.contextPct, 65)
+  // ---- conversation scope (sessionItems) ----
+  const sByKey = Object.fromEntries(r.sessionItems.map((i) => [i.key, i]))
+  assert.deepEqual(r.sessionItems.map((i) => i.key).sort(), ['batch', 'compress'])
+  assert.ok(!sByKey.cache && !sByKey.offpeak, 'platform cache / peak discounts are not counted')
+  // compress (same scope: 上下文重复读取的缓存费): 优化前 = 1,250,000 * 0.02/M * 110 = 2.75；优化后 = 650,000 * 0.02/M * 110 = 1.43；省 1.32
+  assert.ok(Math.abs(sByKey.compress.savedCny - 1.32) < 1e-9)
+  assert.ok(Math.abs(sByKey.compress.beforeCny - 2.75) < 1e-9)
+  assert.ok(Math.abs(sByKey.compress.afterCny - 1.43) < 1e-9)
+  assert.ok(sByKey.compress.scope.includes('上下文'))
+  assert.ok(sByKey.compress.explain.includes('没压缩'))
+  assert.equal(sByKey.compress.owner, 'billion-context（上下文压缩）')
+  // batch: 20 avoided steps × (5.9 / 100 per step) = 1.18 ; before = 5.9 + 1.18
+  assert.ok(Math.abs(sByKey.batch.savedCny - 1.18) < 1e-9)
+  assert.ok(Math.abs(sByKey.batch.beforeCny - 7.08) < 1e-9)
+  assert.ok(Math.abs(sByKey.batch.afterCny - 5.9) < 1e-9)
+  assert.equal(sByKey.batch.owner, 'dsh-batch-tool-calls（批量工具调用）')
+
+  // ---- whole-day scope (dayItems / legacy items) ----
+  const dByKey = Object.fromEntries(r.dayItems.map((i) => [i.key, i]))
+  for (const key of ['compress', 'batch', 'self']) assert.ok(dByKey[key], 'missing day item ' + key)
+  for (const key of ['cache', 'offpeak', 'review', 'failed', 'prune']) assert.ok(!dByKey[key], 'unexpected day item ' + key)
+  assert.equal(r.items, r.dayItems)
+  // day compress = 1.32 × (session-a's today cost 2.0 / its total cost 5.9) = 0.4474576
+  const shareA = 2.0 / 5.9
+  assert.ok(Math.abs(dByKey.compress.savedCny - 1.32 * shareA) < 1e-9)
+  assert.ok(Math.abs(dByKey.compress.afterCny - 12.9) < 1e-9)
+  assert.equal(dByKey.compress.owner, 'billion-context（上下文压缩）')
+  // day batch = 1.18 × (2.0 / 5.9) = 0.4
+  assert.ok(Math.abs(dByKey.batch.savedCny - 0.4) < 1e-9)
+  assert.ok(Math.abs(dByKey.batch.beforeCny - 13.3) < 1e-9)
+  assert.equal(dByKey.batch.owner, 'dsh-batch-tool-calls（批量工具调用）')
+  // self: running cost 0 → 0
+  assert.equal(dByKey.self.savedCny, 0)
+  assert.equal(dByKey.self.beforeCny, 0)
+  assert.equal(dByKey.self.afterCny, 0)
+
+  // ---- opportunities (estimated, not realized) ----
+  const oByKey = Object.fromEntries(r.opportunities.map((i) => [i.key, i]))
+  // context: (650000-250000)*0.02/1e6 = 0.008 per call * 100 = 0.8
+  assert.ok(Math.abs(oByKey.context.savedCny - 0.8) < 1e-9)
+  assert.equal(oByKey.context.estimated, true)
+  // output: session 150000 tokens × 4/M = 0.6 × 25% = 0.15
+  assert.ok(Math.abs(oByKey.output.savedCny - 0.15) < 1e-9)
+  assert.equal(oByKey.output.beforeCny, 0.6)
+  // outputDay: today 160000 tokens × 4/M = 0.64 × 25% = 0.16
+  assert.ok(Math.abs(oByKey.outputDay.savedCny - 0.16) < 1e-9)
+  // per-plugin attribution
+  const byOwner = Object.fromEntries(r.plugins.map((p) => [p.owner, p]))
+  assert.ok(byOwner['billion-context（上下文压缩）'])
+  assert.equal(byOwner['billion-context（上下文压缩）'].auto, true)
+  assert.ok(Math.abs(byOwner['billion-context（上下文压缩）'].savedCny - (1.32 + 1.32 * (2.0 / 5.9))) < 1e-9)
+  assert.ok(byOwner['dsh-batch-tool-calls（批量工具调用）'])
+  assert.ok(Math.abs(byOwner['dsh-batch-tool-calls（批量工具调用）'].savedCny - 1.58) < 1e-9)
+  assert.ok(!byOwner['DeepSeek 自动上下文缓存（平台）'])
+  assert.ok(byOwner['dsh-cost-guard（本插件，自动）'])
+  assert.ok(byOwner['codex-cost-bridge（归因桥接，自动）']?.support)
+  // plugin audit: quantified savings per plugin + qualitative notes for other installed plugins
+  const pa = Object.fromEntries(r.pluginAudit.items.map((p) => [p.name, p]))
+  assert.equal(pa['billion-context'].status, 'quantified')
+  assert.ok(Math.abs(pa['billion-context'].savedSessionCny - 1.32) < 1e-9)
+  assert.ok(Math.abs(pa['billion-context'].savedTodayCny - 1.32 * shareA) < 1e-9)
+  assert.equal(pa['dsh-batch-tool-calls'].status, 'quantified')
+  assert.ok(Math.abs(pa['dsh-batch-tool-calls'].savedTodayCny - 0.4) < 1e-9)
+  assert.equal(pa['dsh-cost-guard'].status, 'quantified')
+  assert.equal(pa['cc-safety-net'].status, 'support')
+  assert.equal(pa['dsh-tool-budget'].status, 'indirect')
+  assert.equal(r.pluginAudit.otherCount, 0)
+  // unknown plugins are classified from their package name/description text, never counted as quantified savings
+  assert.equal(pa['some-ui-plugin'].status, 'none')
+  assert.equal(pa['some-ui-plugin'].savedTodayCny, 0)
+  assert.equal(r.pluginAudit.items.length, 6)
+  assert.ok(r.tips.some((t) => t.level === 'warn' && t.text.includes('上下文')))
+  assert.ok(r.tips.some((t) => t.text.includes('复核/管理')))
+  assert.equal(localDayKey(nowMs), '2026-12-30')
+  // 本轮（输入一句 → 开始预测）：本会话 5 轮逐轮步数中位 20，每批均价 5.9/110 → 每轮 1.0727
+  assert.equal(r.turnEstimate.source, 'session')
+  assert.equal(r.turnEstimate.sessionTurns, 5)
+  assert.equal(r.turnEstimate.medianTurnCalls, 20)
+  assert.ok(Math.abs(r.turnEstimate.perCallCostCny - 5.9 / 110) < 1e-12)
+  assert.ok(Math.abs(r.turnEstimate.avgTurnCostCny - (5.9 / 110) * 20) < 1e-9)
+  assert.ok(Math.abs(r.turnEstimate.callsPerTurn - 22) < 1e-9)
+})
+
+test('report on unknown session still returns today + predictions', async () => {
+  const r = await buildReport({ sessionId: 'session-new', nowMs, deps: { ledger, bridgeState, projections } })
+  assert.equal(r.ok, true)
+  assert.equal(r.session.totalCny, 0)
+  assert.equal(r.session.contextPct, null)
+  assert.equal(r.prediction.hasActive, false)
+  assert.equal(r.prediction.predictedTotal > 0, true)
+  // 新会话还没轮数：回退到历史会话「花费/轮数」的中位（session-a: 5.9/5 = 1.18），再按每批均价折回批数
+  assert.equal(r.turnEstimate.source, 'history')
+  assert.equal(r.turnEstimate.sessionTurns, 0)
+  assert.ok(Math.abs(r.turnEstimate.avgTurnCostCny - 1.18) < 1e-9)
+  assert.ok(Math.abs(r.turnEstimate.medianTurnCalls - 1.18 / r.turnEstimate.perCallCostCny) < 1e-9)
+  assert.equal(r.turnEstimate.source, 'history')
+})
+
+test('readProjections prefers pressureTokens over raw surfaceTokens (DSH footer 口径)', async () => {
+  const fs = await import('node:fs/promises')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'guard-proj-'))
+  const surface = [{ seq: 1, cat: 'user', tokens: 10 }, { seq: 2, cat: 'assistant', tokens: 50 }, { seq: 3, cat: 'assistant', tokens: 30 }, { seq: 4, cat: 'user', tokens: 8 }, { seq: 5, cat: 'tool', tokens: 20 }, { seq: 6, cat: 'user', tokens: 7 }, { seq: 7, cat: 'assistant', tokens: 9 }]
+  await fs.writeFile(path.join(tmp, 'session-xyz.json'), JSON.stringify({ record: { rows: { contextPressure: { val: { surfaceTokens: 1236691, contextWindow: 1048576, pressureTokens: 361522, sampledSurfaceTokens: 1235736 } }, contextActivity: { val: { days: { '2026-12-30': { turns: 4 }, '2026-12-29': { turns: 3 } } } }, contextTimeline: { val: { surface } } } } }))
+  const m = await readProjections(tmp)
+  const p = m.get('session-xyz')
+  assert.equal(p.contextUsed, 361522)
+  assert.equal(p.contextRaw, 1236691)
+  assert.equal(p.contextWindow, 1048576)
+  assert.equal(p.turns, 7)
+  assert.deepEqual(p.turnSteps, [2, 1])
+  await fs.rm(tmp, { recursive: true, force: true })
+})
+
+test('readProjections picks up turnOpen / lastTurn for in-progress detection', async () => {
+  const fs = await import('node:fs/promises')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'guard-proj2-'))
+  await fs.writeFile(path.join(tmp, 'session-open.json'), JSON.stringify({ record: { rows: {
+    contextPressure: { val: { pressureTokens: 100, surfaceTokens: 200, contextWindow: 1000 } },
+    approvalState: { val: { turnOpen: true } },
+    turnBoundary: { val: { lastTurn: 44, openTurnStartSeq: 500 } },
+    contextActivity: { val: { days: {} } },
+  } } }))
+  const m = await readProjections(tmp)
+  const p = m.get('session-open')
+  assert.equal(p.turnOpen, true)
+  assert.equal(p.lastTurn, 44)
+  await fs.rm(tmp, { recursive: true, force: true })
+})
+
+const trajectory = {
+  cost: 1.5, apiCost: 1.3, totalSteps: 5, totalCalls: 3,
+  operations: [
+    { kind: 'tool', tools: ['pwsh'], cost: 0.6, calls: 2, steps: 3 },
+    { kind: 'tool', tools: ['read'], cost: 0.3, calls: 1, steps: 1 },
+    { kind: 'model', tools: [], cost: 0.4, calls: 1, steps: 1 },
+  ],
+  steps: [
+    { turn: 7, kind: 'tool', tools: ['pwsh'], cost: 0.3, calls: 1 },
+    { turn: 7, kind: 'tool', tools: ['read'], cost: 0.1, calls: 1 },
+    { turn: 6, kind: 'model', tools: [], cost: 0.4, calls: 1 },
+  ],
+}
+
+test('buildLive: session & current-turn fee breakdown from cost-meter trajectory', () => {
+  assert.equal(stepCategoryLabel({ kind: 'model' }), '模型回复')
+  assert.equal(stepCategoryLabel({ kind: 'tool', tools: ['pwsh'] }), 'PowerShell 执行')
+  assert.equal(stepCategoryLabel({ kind: 'tool', tools: ['pwsh', 'read'] }), 'PowerShell 执行 + 读取文件')
+  assert.equal(stepCategoryLabel({ kind: 'tool', tools: ['write'] }), '写入文件')
+  assert.equal(stepCategoryLabel({ kind: 'tool', tools: ['unknown-tool'] }), 'unknown-tool')
+  assert.equal(stepCategoryLabel({ kind: 'multi-tool', tools: [] }), '多类工具')
+  assert.equal(stepCategoryLabel({}), '未归类调用')
+  const live = buildLive(trajectory, { turnOpen: true, lastTurnHint: 7 })
+  assert.equal(live.available, true)
+  assert.equal(live.turnOpen, true)
+  assert.equal(live.lastTurn, 7)
+  assert.ok(Math.abs(live.session.costCny - 1.5) < 1e-9)
+  assert.equal(live.session.categories[0].label, 'PowerShell 执行')
+  assert.ok(Math.abs(live.session.categories[0].costCny - 0.6) < 1e-9)
+  assert.equal(live.session.categories[0].calls, 2)
+  assert.equal(live.session.categories[0].steps, 3)
+  assert.ok(Math.abs(live.session.categories.reduce((n, c) => n + c.sharePct, 0) - 100) < 1e-9)
+  assert.equal(live.turn.number, 7)
+  assert.ok(Math.abs(live.turn.costCny - 0.4) < 1e-9)
+  assert.equal(live.turn.steps, 2)
+  assert.equal(live.turn.calls, 2)
+  assert.deepEqual(live.turn.categories.map((c) => c.label), ['PowerShell 执行', '读取文件'])
+  const none = buildLive(null, { turnOpen: false, lastTurnHint: 3 })
+  assert.equal(none.available, false)
+  assert.equal(none.lastTurn, 3)
+})
+
+test('live pie data: calls grouped by kind+tools (distinct slices), steps carry billing parts', () => {
+  const traj = {
+    cost: 1.9, totalSteps: 2, totalCalls: 4,
+    operationGroups: [
+      { kind: 'command', tools: ['pwsh'], cost: 0.8, calls: 3, steps: 2 },
+      { kind: 'multi-tool', tools: ['cua', 'cua_run_code'], cost: 0.5, calls: 2, steps: 1 },
+      { kind: 'command', tools: ['pwsh'], cost: 0.2, calls: 1, steps: 1 },
+      { kind: 'model', tools: [], cost: 0.4, calls: 1, steps: 1 },
+    ],
+    steps: [
+      { key: 't9-s1', turn: 9, step: 1, kind: 'multi-tool', tools: ['cua', 'cua_run_code'], cost: 0.5, calls: 2, rows: [
+        { bucket: 'cacheRead', cost: 0.3, tokens: 200000 },
+        { bucket: 'input', cost: 0.12, tokens: 5000 },
+        { bucket: 'output', cost: 0.08, tokens: 1000 },
+      ] },
+      { key: 't9-s2', turn: 9, step: 2, kind: 'model', tools: [], cost: 0.4, calls: 1, rows: [{ bucket: 'output', cost: 0.4, tokens: 9000 }] },
+    ],
+  }
+  const live = buildLive(traj, { turnOpen: true, lastTurnHint: 9 })
+  const cat = live.session.categories
+  assert.equal(cat.length, 3, 'same kind+tools merge; different kind/tools stay separate slices')
+  const pwsh = cat.find((c) => c.tools[0] === 'pwsh')
+  assert.equal(pwsh.label, 'PowerShell 执行')
+  assert.ok(Math.abs(pwsh.costCny - 1.0) < 1e-9)
+  assert.equal(pwsh.calls, 4)
+  assert.equal(pwsh.steps, 3)
+  assert.equal(new Set(cat.map((c) => c.key)).size, cat.length)
+  assert.deepEqual(live.turn.categories.map((c) => c.key).sort(), ['model|', 'tool|cua+cua_run_code'])
+  const step = live.turn.stepList.find((s) => s.step === 1)
+  assert.equal(step.key, 't9-s1')
+  assert.deepEqual(step.parts.map((p) => p.bucket), ['cacheRead', 'input', 'output'])
+  assert.equal(step.parts[0].label, '缓存读取')
+  assert.ok(Math.abs(step.parts.reduce((n, p) => n + p.sharePct, 0) - 100) < 1e-9)
+  assert.equal(live.turn.stepList.find((s) => s.step === 2).parts.length, 1)
+})
+
+test('real DSH trajectory shape: every step kind is "model", tool calls live in tools[] (labels/keys must use tools)', () => {
+  // Shape observed live from cost-meter getSessionTrajectory(detail:'full') in DSH:
+  // [turn, step, kind='model', tools=['cua','cua_run_code'], ...] / tools=['pwsh'] / tools=[] for real model replies.
+  assert.equal(stepCategoryLabel({ kind: 'model', tools: ['pwsh'] }), 'PowerShell 执行')
+  assert.equal(stepCategoryLabel({ kind: 'model', tools: ['cua', 'cua_run_code'] }), '电脑操作 + 电脑操作')
+  assert.equal(stepCategoryLabel({ kind: 'model', tools: ['grep'] }), '内容搜索')
+  assert.equal(stepCategoryLabel({ kind: 'model', tools: [] }), '模型回复')
+  assert.equal(leafKeyOf({ kind: 'model', tools: ['pwsh'] }), 'tool|pwsh')
+  assert.equal(leafKeyOf({ kind: 'model', tools: ['pwsh'] }), leafKeyOf({ kind: 'command', tools: ['pwsh'] }), 'provider kind must not split the same tool call')
+  assert.equal(leafKeyOf({ kind: 'model', tools: ['cua_run_code', 'cua'] }), leafKeyOf({ kind: 'multi-tool', tools: ['cua', 'cua_run_code'] }))
+  assert.equal(leafKeyOf({ kind: 'model', tools: [] }), 'model|')
+  const traj = {
+    cost: 0.05, totalSteps: 5, totalCalls: 5,
+    operationGroups: [
+      { kind: 'model', tools: ['pwsh'], cost: 0.02, calls: 2, steps: 2 },
+      { kind: 'model', tools: ['cua', 'cua_run_code'], cost: 0.012, calls: 1, steps: 1 },
+      { kind: 'model', tools: [], cost: 0.008, calls: 1, steps: 1 },
+    ],
+    steps: [
+      { key: 't48-s59', turn: 48, step: 59, kind: 'model', tools: ['pwsh'], cost: 0.0023, calls: 1, rows: [{ bucket: 'cacheRead', cost: 0.002, tokens: 100000 }, { bucket: 'output', cost: 0.0003, tokens: 80 }] },
+      { key: 't48-s58', turn: 48, step: 58, kind: 'model', tools: ['pwsh'], cost: 0.0019, calls: 1, rows: [] },
+      { key: 't48-s57', turn: 48, step: 57, kind: 'model', tools: ['cua', 'cua_run_code'], cost: 0.012, calls: 1, rows: [{ bucket: 'input', cost: 0.002, tokens: 1000 }, { bucket: 'cacheRead', cost: 0.008, tokens: 400000 }, { bucket: 'output', cost: 0.002, tokens: 500 }] },
+      { key: 't48-s56', turn: 48, step: 56, kind: 'model', tools: [], cost: 0.008, calls: 1, rows: [] },
+    ],
+  }
+  const live = buildLive(traj, { turnOpen: true, lastTurnHint: 48 })
+  const cats = live.session.categories
+  assert.equal(cats.length, 3)
+  assert.equal(cats[0].label, 'PowerShell 执行')
+  assert.equal(cats[0].key, 'tool|pwsh')
+  assert.ok(Math.abs(cats[0].costCny - 0.02) < 1e-9)
+  assert.equal(cats[0].calls, 2)
+  assert.ok(cats.some((c) => c.label === '电脑操作 + 电脑操作' && c.key === 'tool|cua+cua_run_code'))
+  assert.ok(cats.some((c) => c.label === '模型回复' && c.key === 'model|'))
+  assert.equal(new Set(cats.map((c) => c.label)).size, 3, 'slices must have distinct labels, no repeated 模型回复')
+  const turnCats = live.turn.categories
+  assert.equal(turnCats.length, 3)
+  assert.deepEqual(turnCats.map((c) => c.label).sort(), ['PowerShell 执行', '模型回复', '电脑操作 + 电脑操作'].sort())
+  const pwshSteps = live.turn.stepList.filter((s) => s.tools[0] === 'pwsh')
+  assert.equal(pwshSteps.length, 2)
+  assert.ok(pwshSteps.every((s) => s.label === 'PowerShell 执行' && s.kind === 'tool'))
+  const detail = live.turn.stepList.find((s) => s.step === 59)
+  assert.deepEqual(detail.parts.map((p) => p.bucket), ['cacheRead', 'output'])
+})
+
+test('buildReport live + waterfall: baseline = actual + Σ saved, chain stays consistent', async () => {
+  const mine = new Map(projections)
+  mine.set('session-a', { ...projections.get('session-a'), turnOpen: true, lastTurn: 7 })
+  const r = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections: mine, trajectory } })
+  assert.equal(r.live.available, true)
+  assert.equal(r.live.turnOpen, true)
+  assert.equal(r.live.lastTurn, 7)
+  assert.ok(Math.abs(r.live.session.costCny - 1.5) < 1e-9)
+  assert.ok(Math.abs(r.live.turn.costCny - 0.4) < 1e-9)
+  // whole-day waterfall (== legacy alias r.waterfall)
+  const wfD = r.waterfalls.day
+  assert.equal(r.waterfall, wfD)
+  assert.deepEqual(wfD.steps.map((s) => s.key), ['compress', 'batch'])
+  const sumSavedD = wfD.steps.reduce((n, s) => n + s.savedCny, 0)
+  assert.ok(Math.abs(wfD.baselineCny - (r.today.totalCny + sumSavedD)) < 1e-9)
+  assert.ok(Math.abs(wfD.actualCny - r.today.totalCny) < 1e-9)
+  assert.ok(Math.abs(sumSavedD - wfD.totalSavedCny) < 1e-9)
+  assert.ok(Math.abs(wfD.steps[0].fromCny - wfD.baselineCny) < 1e-9)
+  for (let i = 1; i < wfD.steps.length; i += 1) assert.ok(Math.abs(wfD.steps[i].fromCny - wfD.steps[i - 1].toCny) < 1e-9)
+  assert.ok(Math.abs(wfD.steps[wfD.steps.length - 1].toCny - wfD.actualCny) < 1e-9)
+  assert.equal(wfD.self.savedCny, 0)
+  assert.equal(wfD.self.costCny, 0)
+  // conversation waterfall (session scope only)
+  const wfS = r.waterfalls.session
+  assert.deepEqual(wfS.steps.map((s) => s.key), ['compress', 'batch'])
+  const sumSavedS = wfS.steps.reduce((n, s) => n + s.savedCny, 0)
+  assert.ok(Math.abs(wfS.baselineCny - (r.session.totalCny + sumSavedS)) < 1e-9)
+  assert.ok(Math.abs(wfS.actualCny - r.session.totalCny) < 1e-9)
+  assert.ok(Math.abs(wfS.actualCny - 5.9) < 1e-9)
+  assert.equal(wfS.self, null)
+  for (let i = 1; i < wfS.steps.length; i += 1) assert.ok(Math.abs(wfS.steps[i].fromCny - wfS.steps[i - 1].toCny) < 1e-9)
+  assert.ok(Math.abs(wfS.steps[wfS.steps.length - 1].toCny - wfS.actualCny) < 1e-9)
+  // standalone waterfall with a tiny actual: self stays 0, no negative running balance
+  const small = buildWaterfall(r.items, 0.5)
+  assert.ok(Math.abs(small.actualCny - 0.5) < 1e-9)
+  assert.ok(small.baselineCny >= small.actualCny)
+  for (const s of small.steps) assert.ok(s.toCny >= 0)
+})
+
+test('long-term view: history facts, 30-day extrapolation and avoidable items', async () => {
+  const r = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections } })
+  const lt = r.longTerm
+  // history: 4 sessions on 2 active days; all four sessions are single-day
+  assert.equal(lt.days.count, 2)
+  assert.equal(lt.multiDay.count, 0)
+  assert.equal(lt.singleDay.count, 4)
+  assert.ok(Math.abs(lt.singleDay.medianCny - 4.95) < 1e-9)
+  assert.ok(Math.abs(lt.projection.dailyCny - 12.9) < 1e-9)
+  assert.equal(lt.projection.days, 30)
+  assert.ok(Math.abs(lt.projection.totalCny - 387) < 1e-9)
+  const byKey = Object.fromEntries(lt.items.map((i) => [i.key, i]))
+  for (const key of ['compressLong', 'batchLong', 'outputLong']) assert.ok(byKey[key], 'missing long-term item ' + key)
+  assert.ok(!byKey.reviewLong && !byKey.failedLong, 'practice-based extrapolations are not ledger savings')
+  const shareA = 2.0 / 5.9
+  assert.ok(Math.abs(byKey.compressLong.savedCny - 1.32 * shareA * 30) < 1e-9)
+  assert.ok(Math.abs(byKey.batchLong.savedCny - 0.4 * 30) < 1e-9)
+  assert.ok(Math.abs(byKey.outputLong.savedCny - 0.16 * 30) < 1e-9)
+  assert.ok(!byKey.longSplit, 'no multi-day sessions in the fixture')
+  assert.ok(lt.items.every((i) => i.estimated === true))
+  // unknown session: still returns long-term view, session waterfall is empty with actual 0
+  const r2 = await buildReport({ sessionId: 'session-new', nowMs, deps: { ledger, bridgeState, projections } })
+  assert.equal(r2.waterfalls.session.actualCny, 0)
+  assert.equal(r2.waterfalls.session.steps.length, 0)
+  assert.equal(r2.waterfalls.session.baselineCny, 0)
+  assert.ok(r2.longTerm.singleDay.count === 4)
+})
+
+test('autoBook wiring: pruned tool results become a quantified prune item (session & day)', async () => {
+  const autoBook = {
+    bySession: { 'session-a': { tokensSaved: 50000 } },
+    actions: [
+      { at: nowMs, sessionId: 'session-a', kind: 'prune', ok: true, tokensSaved: 50000 },
+      { at: nowMs, sessionId: 'session-a', kind: 'compact', ok: true },
+      { at: nowMs - 2 * 86400000, sessionId: 'session-a', kind: 'prune', ok: true, tokensSaved: 999999 },
+    ],
+  }
+  const r = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, autoBook } })
+  const sByKey = Object.fromEntries(r.sessionItems.map((i) => [i.key, i]))
+  const dByKey = Object.fromEntries(r.dayItems.map((i) => [i.key, i]))
+  // 50,000 tokens × ¥0.02/M = ¥0.001
+  assert.ok(Math.abs(sByKey.prune.savedCny - 0.001) < 1e-12)
+  assert.ok(Math.abs(dByKey.prune.savedCny - 0.001) < 1e-12)
+  assert.equal(sByKey.prune.owner, 'dsh-cost-guard（自动修剪工具结果）')
+  assert.deepEqual(r.waterfalls.session.steps.map((s) => s.key), ['compress', 'batch', 'prune'])
+  assert.deepEqual(r.waterfalls.day.steps.map((s) => s.key), ['compress', 'batch', 'prune'])
+  const pa = Object.fromEntries(r.pluginAudit.items.map((p) => [p.name, p]))
+  assert.ok(Math.abs(pa['dsh-cost-guard'].savedTodayCny - 0.001) < 1e-12)
+  // with an empty injected profileDeps, only dsh-cost-guard is listed (always present)
+  const rEmpty = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, autoBook, profileDeps: {} } })
+  assert.deepEqual(rEmpty.pluginAudit.items.map((p) => p.name), ['dsh-cost-guard'])
+})
+
+test('long session split estimate: multi-day sessions vs single-day median (hypothetical)', async () => {
+  const ledger2 = JSON.parse(JSON.stringify(ledger))
+  ledger2.days['2026-12-28'] = {
+    date: '2026-12-28', costCny: 4.0, calls: 20, attempts: {}, sessions: [
+      { id: 'session-a', title: '格域战线规则与图鉴更新', costCny: 4.0, calls: 20, input: 100000, output: 50000, cacheRead: 10000000, cacheWrite: 0, reasoning: 0, byProviderModel: {} },
+    ],
+  }
+  const r = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger: ledger2, bridgeState, projections } })
+  const lt = r.longTerm
+  // session-a now spans 2 days (12-28 and 12-30): total 5.9 + 4.0 = 9.9 ; other three are single-day
+  assert.equal(lt.multiDay.count, 1)
+  assert.equal(lt.multiDay.activeDays, 2)
+  assert.ok(Math.abs(lt.multiDay.totalCny - 9.9) < 1e-9)
+  assert.equal(lt.multiDay.sessions[0].title, '格域战线规则与图鉴更新')
+  assert.equal(lt.singleDay.count, 3)
+  // singles: 6.0, 4.0, 0.78 → median 4.0
+  assert.ok(Math.abs(lt.singleDay.medianCny - 4.0) < 1e-9)
+  const split = lt.items.find((i) => i.key === 'longSplit')
+  assert.ok(split, 'missing longSplit')
+  assert.ok(Math.abs(split.beforeCny - 9.9) < 1e-9)
+  assert.ok(Math.abs(split.afterCny - 2 * 4.0) < 1e-9)
+  assert.ok(Math.abs(split.savedCny - 1.9) < 1e-9)
+  assert.ok(r.tips.some((t) => t.text.includes('已跨 2 个活跃日')))
+})
+
+test('fetchSessionTrajectory: full detail (keeps step parts + call leaves), tail merged across pages for long sessions', async () => {
+  const calls = []
+  const short = {
+    async getSessionTrajectory(q) {
+      calls.push(q)
+      return { totalSteps: 5, cost: 1, steps: trajectory.steps, operations: [] }
+    },
+  }
+  const a = await fetchSessionTrajectory(short, 'session-a')
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].detail, 'full')
+  assert.equal(calls[0].order, 'time')
+  assert.equal(a.totalSteps, 5)
+  const longCalls = []
+  const long = {
+    async getSessionTrajectory(q) {
+      longCalls.push(q)
+      if (q.offset === 0) {
+        return {
+          totalSteps: 900, cost: 5,
+          steps: [{ key: 's-1-1', turn: 1, step: 1, kind: 'tool', tools: ['pwsh'], cost: 1, calls: 1, rows: [] }],
+          operations: [{ kind: 'tool', tools: ['pwsh'], cost: 4, calls: 10, steps: 20 }],
+          operationGroups: [{ kind: 'tool', tools: ['pwsh'], cost: 4, calls: 10, steps: 20 }],
+        }
+      }
+      if (q.offset === 800) {
+        return {
+          totalSteps: 900, cost: 5, offset: 800,
+          steps: [{ key: 's-44-1', turn: 44, step: 1, kind: 'model', tools: [], cost: 0.2, calls: 1, rows: [
+            { bucket: 'input', cost: 0.05, tokens: 1000 }, { bucket: 'cacheRead', cost: 0.01, tokens: 50000 }, { bucket: 'output', cost: 0.14, tokens: 800 },
+          ] }],
+        }
+      }
+      return { totalSteps: 900, cost: 5, offset: q.offset, steps: [{ key: 's-43-1', turn: 43, step: 1, kind: 'tool', tools: ['pwsh'], cost: 0.3, calls: 1, rows: [] }] }
+    },
+  }
+  const b = await fetchSessionTrajectory(long, 'session-big')
+  assert.equal(longCalls.length, 3, 'first page + tail page + one older page until previous turn is reached')
+  assert.equal(longCalls[0].detail, 'full')
+  assert.equal(longCalls[1].detail, 'full')
+  assert.equal(longCalls[1].offset, 800)
+  assert.equal(longCalls[1].order, 'time')
+  assert.equal(longCalls[2].offset, 700)
+  assert.equal(b.steps.length, 2, 'merged tail + older page, first page steps not duplicated')
+  assert.equal(b.operationGroups[0].tools[0], 'pwsh')
+  const liveB = buildLive(b, { turnOpen: true, lastTurnHint: 44 })
+  assert.ok(Math.abs(liveB.turn.costCny - 0.2) < 1e-9, 'turn only counts the current turn steps')
+  const st = liveB.turn.stepList[0]
+  assert.equal(st.key, 's-44-1')
+  assert.deepEqual(st.parts.map((p) => p.bucket), ['output', 'input', 'cacheRead'])
+  assert.equal(liveB.session.categories[0].label, 'PowerShell 执行')
+  assert.equal(await fetchSessionTrajectory(null, 'x'), null)
+})
+
+test('HTTP handler: owner ok / non-owner 403 / bad id 400 / POST 405', async () => {
+  const handler = createReportHandler({ dshHome: 'C:/nonexistent', cache: { projections: new Map() } })
+  // Use dependency-free happy path by pointing dshHome at a temp dir with files
+  const fs = await import('node:fs/promises')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'guard-test-'))
+  await fs.mkdir(path.join(tmp, 'storages', 'cost-meter'), { recursive: true })
+  await fs.writeFile(path.join(tmp, 'storages', 'cost-meter', 'ledger.json'), JSON.stringify(ledger))
+  let seenQuery = null
+  const fakeMeter = { async getSessionTrajectory(q) { seenQuery = q; return trajectory } }
+  const h2 = createReportHandler({ dshHome: tmp, costMeter: fakeMeter })
+  const call = async (url, method = 'GET', peer = { principal: { kind: 'owner' } }) => {
+    const res = { status: 0, headers: {}, body: '', writeHead(s, h) { this.status = s; this.headers = h }, end(b) { if (b) this.body += b } }
+    await h2({ method, url }, res, peer)
+    return { status: res.status, json: res.body ? JSON.parse(res.body) : null }
+  }
+  const ok = await call(REPORT_ROUTE + '?id=session-a')
+  assert.equal(ok.status, 200)
+  assert.equal(ok.json.ok, true)
+  assert.equal(JSON.stringify(ok.json).includes('items'), true)
+  assert.equal(seenQuery.sessionId, 'session-a')
+  assert.equal(seenQuery.detail, 'full')
+  assert.equal(seenQuery.displayCurrency, 'CNY')
+  assert.equal(ok.json.live.available, true)
+  assert.ok(Math.abs(ok.json.live.session.costCny - 1.5) < 1e-9)
+  assert.ok(Math.abs(ok.json.waterfall.actualCny - ok.json.today.totalCny) < 1e-9)
+  assert.equal((await call(REPORT_ROUTE + '?id=session-a', 'GET', { principal: { kind: 'guest' } })).status, 403)
+  assert.equal((await call(REPORT_ROUTE + '?id=bad%20id')).status, 400)
+  assert.equal((await call(REPORT_ROUTE + '?id=session-a', 'POST')).status, 405)
+  await fs.rm(tmp, { recursive: true, force: true })
+})
+
+test('codex: conversation-native usage comes from bridge state v2 (today / total / days)', async () => {
+  const r = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections } })
+  const cx = r.codex
+  assert.ok(cx, 'report.codex missing')
+  assert.equal(cx.matched, true)
+  assert.equal(cx.model, 'deepseek-flash')
+  assert.equal(cx.latest, null)
+  // session-a bridge row: input 200000, cached 40000000, output 100000, reasoning 40000, calls 100, costUsd 0.6 → ×6.5 = ¥3.9
+  assert.equal(cx.today.calls, 100)
+  assert.equal(cx.today.input, 200000)
+  assert.equal(cx.today.cacheRead, 40000000)
+  assert.equal(cx.today.output, 100000)
+  assert.equal(cx.today.reasoning, 40000)
+  assert.equal(cx.today.cacheWrite, 0)
+  assert.ok(Math.abs(cx.today.costCny - 3.9) < 1e-9)
+  assert.equal(cx.today.tokens, 200000 + 40000000 + 100000)
+  assert.ok(Math.abs(cx.month.costCny - 3.9) < 1e-9)
+  assert.ok(Math.abs(cx.total.costCny - 3.9) < 1e-9)
+  assert.equal(cx.days.length, 1)
+  assert.equal(cx.days[0].date, '2026-12-30')
+  assert.ok(Math.abs(cx.days[0].costCny - 3.9) < 1e-9)
+  assert.equal(cx.days[0].tokens, 200000 + 40000000 + 100000)
+  // unknown conversation → matched false, zeros, no throw
+  const r2 = await buildReport({ sessionId: 'session-new', nowMs, deps: { ledger, bridgeState, projections } })
+  assert.equal(r2.codex.matched, false)
+  assert.equal(r2.codex.total.tokens, 0)
+  assert.equal(r2.codex.total.calls, 0)
+  assert.deepEqual(r2.codex.days, [])
+})
+
+test('wiring: guard owns the Codex view; bridge withdraws its standalone view when guard is present', async () => {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const dir = path.dirname(fileURLToPath(import.meta.url))
+  const guardClient = fs.readFileSync(path.join(dir, '..', 'client.js'), 'utf8')
+  assert.ok(guardClient.includes('__DSH_COST_GUARD_ACTIVE__ = true'))
+  assert.ok(guardClient.includes("dispatchEvent(new Event('dsh-cost-guard:ready'))"))
+  assert.ok(guardClient.includes('Codex 原生用量（本对话）'))
+  assert.ok(guardClient.includes('本对话费用瀑布'))
+  assert.ok(guardClient.includes('整天费用瀑布'))
+  assert.ok(guardClient.includes('手动项（需你配合，全部归在这里）'))
+  assert.ok(guardClient.includes('短期机会') && guardClient.includes('长期假设'))
+  assert.ok(guardClient.includes('今日合计（DSH + Codex）'))
+  assert.ok(guardClient.includes("title: '实时消耗'"))
+  assert.ok(guardClient.includes('本轮消耗 · 第 '))
+  assert.ok(guardClient.includes('已装插件 · 费用评估'))
+  assert.ok(guardClient.includes('插件实际优化'))
+  assert.ok(!guardClient.includes('缓存命中红利'), 'platform cache savings must not be listed')
+  assert.ok(!guardClient.includes('谷时运行红利'), 'peak/off-peak price savings must not be listed')
+  assert.ok(!guardClient.includes('预计本会话总花费'))
+  assert.ok(!guardClient.includes('下一轮预估'))
+  const bridgePath = path.join(dir, '..', '..', 'codex-cost-bridge', 'client.js')
+  if (fs.existsSync(bridgePath)) {
+    const bridgeClient = fs.readFileSync(bridgePath, 'utf8')
+    assert.ok(bridgeClient.includes('__DSH_COST_GUARD_ACTIVE__'))
+    assert.ok(bridgeClient.includes("addEventListener('dsh-cost-guard:ready', withdraw)"))
+    assert.ok(bridgeClient.includes('codex-cost-bridge-usage'))
+  }
+})
+
+test('auto optimizer book: records prunes & compactions and summarizes per session', () => {
+  const book = createAutoBook()
+  recordAuto(book, { at: 1000, sessionId: 'session-a', kind: 'prune', ok: true, label: '自动修剪超大工具结果', detail: 'x', charsRemoved: 4000, prunedBlocks: 2 })
+  recordAuto(book, { at: 2000, sessionId: 'session-a', kind: 'compact', ok: false, label: '自动压缩上下文（未执行）', detail: 'blocked' })
+  recordAuto(book, { at: 3000, sessionId: 'session-b', kind: 'prune', ok: true, charsRemoved: 800, prunedBlocks: 1 })
+  const sum = summarizeAuto(book, { sessionId: 'session-a', enabled: true, thresholds: { compactPct: 0.85 } })
+  assert.equal(sum.totals.pruneRuns, 2)
+  assert.equal(sum.totals.charsRemoved, 4800)
+  assert.equal(sum.totals.tokensSaved, 1200)
+  assert.equal(sum.totals.prunedBlocks, 3)
+  assert.equal(sum.totals.compactAttempts, 1)
+  assert.equal(sum.totals.compactOk, 0)
+  assert.equal(sum.session.pruneRuns, 1)
+  assert.equal(sum.session.charsRemoved, 4000)
+  assert.equal(sum.session.compactAttempts, 1)
+  assert.equal(sum.actions.length, 3)
+  assert.equal(sum.actions[0].sessionId, 'session-b')
+  assert.equal(sum.sessionActions[0].kind, 'compact')
+  assert.equal(estimateTokens(4000), 1000)
+  // disabled + empty book never throws
+  const empty = summarizeAuto(null, { enabled: false })
+  assert.equal(empty.enabled, false)
+  assert.equal(empty.actions.length, 0)
+  assert.equal(empty.totals.charsRemoved, 0)
+})
+
+test('buildReport carries auto snapshot and today sessions (for UI composition)', async () => {
+  const book = createAutoBook()
+  recordAuto(book, { sessionId: 'session-a', kind: 'prune', ok: true, charsRemoved: 1200, prunedBlocks: 1 })
+  const auto = summarizeAuto(book, { sessionId: 'session-a', enabled: true })
+  const r = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, auto } })
+  assert.deepEqual(r.auto, auto)
+  assert.ok(Array.isArray(r.today.sessions))
+  assert.ok(r.today.sessions.length > 0)
+  assert.ok(r.today.sessions.every((x) => typeof x.title === 'string' && typeof x.costCny === 'number'))
+  assert.ok(r.today.sessions.every((x, i, arr) => i === 0 || arr[i - 1].costCny >= x.costCny), 'today sessions sorted by cost')
+})
+
+test('client UI: no 说人话 wording; has charts, Codex-in-category merge, auto panel', async () => {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const clientSrc = fs.readFileSync(path.join(here, '..', 'client.js'), 'utf8')
+  const indexSrc = fs.readFileSync(path.join(here, '..', 'index.js'), 'utf8')
+  assert.ok(!clientSrc.includes('说人话'), 'client must not contain 说人话')
+  for (const text of ['本会话费用构成（含 Codex）', '今日花费构成（按会话 & Codex）', '自动优化（插件自动执行）', '费用瀑布', 'Codex 原生调用', 'mergeCodexCats']) {
+    assert.ok(clientSrc.includes(text), 'client missing ' + text)
+  }
+  assert.ok(indexSrc.includes('toolResultPruner'), 'index should use official toolResultPruner')
+  assert.ok(indexSrc.includes('compactNow'), 'index should try official compaction')
+  assert.ok(indexSrc.includes('agent/created'), 'index should listen for agents')
+})
+
+test('0.6 settings: normalize clamps, handler enforces owner and round-trips', async () => {
+  const n = normalizeSettings({ autoCompactPct: 1.7, autoPromptReview: false, autoCallGuard: 0 })
+  assert.equal(n.autoCompactPct, 0.98)
+  assert.equal(n.autoPromptReview, false)
+  assert.equal(n.autoCallGuard, false)
+  assert.equal(n.autoOptimize, true)
+  const settings = normalizeSettings({})
+  const applied = []
+  const persisted = []
+  const handle = createSettingsHandler({ settings, onApply: (s) => applied.push(s), persist: (s) => persisted.push(s) })
+  const call = async (method, body, peer) => {
+    const out = { status: 0, payload: null }
+    const res = { writeHead(s) { out.status = s }, end(txt) { try { out.payload = JSON.parse(txt) } catch { out.payload = txt } } }
+    const req = { method, async *[Symbol.asyncIterator]() { if (body !== undefined) yield Buffer.from(JSON.stringify(body)) } }
+    await handle(req, res, peer)
+    return out
+  }
+  const denied = await call('GET', undefined, { principal: { kind: 'guest' } })
+  assert.equal(denied.status, 403)
+  const got = await call('GET', undefined, { principal: { kind: 'owner' } })
+  assert.equal(got.status, 200)
+  assert.equal(got.payload.settings.autoCompactPct, 0.85)
+  const post = await call('POST', { autoPromptReview: false, autoCompactPct: 0.7 }, { principal: { kind: 'owner' } })
+  assert.equal(post.status, 200)
+  assert.equal(post.payload.settings.autoPromptReview, false)
+  assert.equal(post.payload.settings.autoCompactPct, 0.7)
+  assert.equal(post.payload.persisted, true)
+  assert.equal(applied.length, 1)
+  assert.equal(persisted.length, 1)
+  assert.equal(settings.autoPromptReview, false)
+  assert.equal(SETTINGS_ROUTE, '/cost-guard/settings')
+})
+
+test('0.6 tool guard: blocks empty shell, duplicate reads on 2nd call, other tools on 3rd call; different args pass', async () => {
+  const autoBook = createAutoBook()
+  const settings = normalizeSettings({})
+  const guard = createToolGuard({ getSettings: () => settings, autoBook, estimateStepCny: () => 0.01, sessionIdOf: (a) => a?.sessionId || 's1' })
+  const exec = (name, args, agent = { sessionId: 's1' }) => ({ name, args, agent, arguments: args })
+  const next = () => Promise.resolve({ kind: 'allow', marker: true })
+  // empty shell command denied
+  const d0 = await guard.onPreTool(exec('pwsh', { command: '   ' }), next)
+  assert.equal(d0.kind, 'deny')
+  assert.ok(d0.reason.includes('空命令'))
+  // first read allowed, second identical read denied
+  const r1 = await guard.onPreTool(exec('read', { path: 'a.bin' }), next)
+  assert.equal(r1.kind, 'allow')
+  const r2 = await guard.onPreTool(exec('read', { path: 'a.bin' }), next)
+  assert.equal(r2.kind, 'deny')
+  // different args reset the streak
+  const r3 = await guard.onPreTool(exec('read', { path: 'b.bin' }), next)
+  assert.equal(r3.kind, 'allow')
+  // other tool: first and second allowed, third identical denied
+  const w1 = await guard.onPreTool(exec('write', { path: 'x', content: '1' }), next)
+  const w2 = await guard.onPreTool(exec('write', { path: 'x', content: '1' }), next)
+  const w3 = await guard.onPreTool(exec('write', { path: 'x', content: '1' }), next)
+  assert.equal(w1.kind, 'allow')
+  assert.equal(w2.kind, 'allow')
+  assert.equal(w3.kind, 'deny')
+  // reset allows again
+  guard.resetAgent({ sessionId: 's1' })
+  const w4 = await guard.onPreTool(exec('write', { path: 'x', content: '1' }), next)
+  assert.equal(w4.kind, 'allow')
+  // disabled guard passes everything
+  settings.autoCallGuard = false
+  const off = await guard.onPreTool(exec('write', { path: 'x', content: '1' }), next)
+  assert.equal(off.kind, 'allow')
+  assert.equal(guard.states.size, 1)
+  const s = summarizeAuto(autoBook, { sessionId: 's1', enabled: true })
+  assert.ok(s.totals.guardBlocks >= 2, 'guard blocks are recorded')
+  assert.ok(s.session.guardBlocks >= 2)
+  assert.ok(s.totals.guardSavedCny > 0)
+})
+
+test('0.6 prompt review: registers section only when enabled and disposes on disable', () => {
+  const sections = []
+  let disposed = 0
+  const scoped = {
+    systemPrompt: { section(opt) { sections.push(opt); return () => { disposed += 1 } } },
+    effect(fn) { const cleanup = fn(); return cleanup },
+  }
+  let active = true
+  const ctx = { inject(deps, cb) { assert.deepEqual(deps, ['systemPrompt']); cb(scoped) } }
+  const pr = setupPromptReview(ctx, { getEnabled: () => active })
+  assert.equal(pr.active, true)
+  assert.equal(sections.length, 1)
+  assert.equal(sections[0].name, 'dsh-cost-guard:final-review')
+  assert.ok(sections[0].text.includes('最终审查'))
+  assert.equal(pr.apply(false), true)
+  assert.equal(pr.active, false)
+  assert.equal(disposed, 1)
+  assert.equal(pr.apply(true), true)
+  assert.equal(sections.length, 2)
+  assert.equal(pr.apply(true), true)
+  assert.equal(sections.length, 2, 'idempotent enable')
+})
+
+test('0.6 analyzer: classify unknown plugins by text, never quantify unknown savings', async () => {
+  const { analyzePlugins } = await import('../lib/analyzer.js')
+  const res = await analyzePlugins({
+    installedDeps: { 'billion-context': '1', 'dsh-batch-tool-calls': '1', 'my-compress-helper': '1', 'x-billing-tool': '1', 'x-theme-pack': '1' },
+    profileDir: '',
+    runtime: { compressSessionCny: 0.5, compressDayCny: 0.2, batchSessionCny: 0.1, batchDayCny: 0.05 },
+  })
+  const by = Object.fromEntries(res.items.map((p) => [p.name, p]))
+  assert.equal(by['my-compress-helper'].status, 'likely')
+  assert.equal(by['x-billing-tool'].status, 'support')
+  assert.equal(by['x-theme-pack'].status, 'none')
+  for (const n of ['my-compress-helper', 'x-billing-tool', 'x-theme-pack']) {
+    assert.equal(by[n].savedSessionCny, 0)
+    assert.equal(by[n].savedTodayCny, 0)
+  }
+  assert.ok(Math.abs(by['billion-context'].savedTodayCny - 0.2) < 1e-9)
+  assert.equal(by['dsh-cost-guard'].status, 'quantified')
+  assert.equal(res.items.length, 6)
+})
+
+test('0.6 client wiring: right sidebar, folds, settings, step donut, opportunities group', async () => {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const clientSrc = fs.readFileSync(path.join(here, '..', 'client.js'), 'utf8')
+  for (const text of ['sidebarRightTabs', 'sidebar.right.pane.tab', 'sidebar.right.pane.tab.title', "SIDEBAR_ID = 'dsh-cost-guard'", 'StepSpend', 'SettingsPanel', '/cost-guard/settings', 'function Fold', '收起设置', '手动项（需你配合，全部归在这里）']) {
+    assert.ok(clientSrc.includes(text), 'client missing ' + text)
+  }
+  assert.ok(!clientSrc.includes('说人话'))
+})
+
+test('0.7 client pie colors: fixed distinct color per call type, step rows expandable with own pie', async () => {
+  const fs = await import('node:fs')
+  const vm = await import('node:vm')
+  const path = await import('node:path')
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const clientSrc = fs.readFileSync(path.join(here, '..', 'client.js'), 'utf8')
+  const ReactStub = { createElement() { return null }, useEffect() {}, useState(v) { return [v, () => {}] }, useRef(v) { return { current: v } } }
+  const sandbox = { window: { __ModuleLoader__: { load(d) { sandbox.__def = d } }, addEventListener() {}, dispatchEvent() {} }, console, setTimeout, clearTimeout }
+  vm.runInNewContext(clientSrc, sandbox)
+  const plugin = sandbox.__def.factory((id) => (id === 'react' ? ReactStub : {}))
+  const { callColor, leafKeyOfClient, bucketColor } = plugin.__test
+  const pwsh = { kind: 'command', tools: ['pwsh'], label: 'PowerShell 执行' }
+  const read = { kind: 'read', tools: ['read'], label: '读取文件' }
+  const cua = { kind: 'multi-tool', tools: ['cua_run_code', 'cua'], label: '电脑操作 + 电脑操作' }
+  const model = { kind: 'model', tools: [], label: '模型回复' }
+  assert.equal(leafKeyOfClient(cua), leafKeyOfClient({ kind: 'multi-tool', tools: ['cua', 'cua_run_code'] }), 'tool order does not change leaf')
+  const colors = [pwsh, read, cua, model].map((c) => callColor(c))
+  assert.equal(new Set(colors).size, 4, 'different calls must use different colors')
+  assert.equal(callColor(pwsh), callColor({ kind: 'command', tools: ['pwsh'] }), 'same call keeps the same color across steps')
+  assert.equal(callColor(model), '#ff648f')
+  assert.equal(callColor({ kind: 'command', tools: ['pwsh'] }), callColor({ kind: 'command', tools: ['pwsh'], label: 'x' }), 'color is driven by kind+tools, not label or index')
+  // real trajectory shape: kind='model' + tools ['pwsh'] must NOT be colored/labelled as model reply
+  const realPwsh = { kind: 'model', tools: ['pwsh'], label: '模型回复' }
+  assert.equal(callColor(realPwsh), callColor(pwsh), 'pwsh step (kind=model, tools=[pwsh]) gets the pwsh color')
+  assert.notEqual(callColor(realPwsh), callColor(model))
+  assert.equal(leafKeyOfClient(realPwsh), 'tool|pwsh')
+  assert.equal(leafKeyOfClient({ kind: 'model', tools: ['cua_run_code', 'cua'] }), 'tool|cua+cua_run_code')
+  assert.equal(leafKeyOfClient(model), 'model|')
+  assert.equal(callColor({ kind: 'model', tools: [] }), '#ff648f')
+  assert.equal(callColor({ kind: 'model', tools: ['read'] }), '#ffae19')
+  assert.notEqual(bucketColor('input'), bucketColor('cacheRead'))
+  assert.notEqual(bucketColor('output'), bucketColor('reasoning'))
+  for (const text of ['aria-expanded', 'data-step-detail', 'useState(null)', 'expandable-hint-not-needed']) {
+    if (text === 'expandable-hint-not-needed') continue
+    assert.ok(clientSrc.includes(text), 'client missing ' + text)
+  }
+  assert.ok(!clientSrc.includes('PALETTE[groups.length % PALETTE.length]'), 'no index-cycled pie colors')
+})
+
+test('0.9 whole-round billing buckets: summarizeParts merges by bucket and turn.parts covers every step', () => {
+  const merged = summarizeParts([
+    { parts: [{ bucket: 'input', costCny: 0.1, tokens: 100 }, { bucket: 'cacheRead', costCny: 0.2, tokens: 200 }, { bucket: 'input', costCny: 0.05, tokens: 50 }] },
+    { parts: [{ bucket: 'output', costCny: 0.3, tokens: 30 }, { bucket: 'cacheRead', costCny: 0.05, tokens: 50 }] },
+  ])
+  assert.deepEqual(merged.parts.map((p) => p.bucket), ['output', 'cacheRead', 'input'])
+  assert.ok(Math.abs(merged.totalCny - 0.7) < 1e-9)
+  const by = Object.fromEntries(merged.parts.map((p) => [p.bucket, p]))
+  assert.ok(Math.abs(by.input.costCny - 0.15) < 1e-9)
+  assert.equal(by.input.tokens, 150)
+  assert.ok(Math.abs(by.cacheRead.costCny - 0.25) < 1e-9)
+  assert.ok(Math.abs(merged.parts.reduce((n, p) => n + p.sharePct, 0) - 100) < 1e-9)
+  assert.deepEqual(summarizeParts([]), { parts: [], totalCny: 0 })
+
+  const steps = []
+  for (let i = 0; i < 38; i++) {
+    steps.push({ key: `t5-s${i + 1}`, turn: 5, step: i + 1, kind: 'model', tools: ['pwsh'], cost: 0.01, calls: 1, rows: [
+      { bucket: 'cacheRead', cost: 0.006, tokens: 1000 },
+      { bucket: 'output', cost: 0.004, tokens: 100 },
+    ] })
+  }
+  steps.push({ key: 't4-s1', turn: 4, step: 1, kind: 'model', tools: [], cost: 0.5, calls: 1, rows: [{ bucket: 'input', cost: 0.5, tokens: 5000 }] })
+  const live = buildLive({ cost: 0.88, totalSteps: 39, totalCalls: 39, operationGroups: [{ kind: 'model', tools: ['pwsh'], cost: 0.38, calls: 38, steps: 38 }, { kind: 'model', tools: [], cost: 0.5, calls: 1, steps: 1 }], steps }, { turnOpen: true, lastTurnHint: 5 })
+  assert.equal(live.turn.number, 5)
+  assert.equal(live.turn.steps, 38)
+  assert.equal(live.turn.stepList.length, 36, 'step rows stay capped at 36')
+  assert.ok(Math.abs(live.turn.costCny - 0.38) < 1e-9)
+  assert.ok(Math.abs(live.turn.partsCny - 0.38) < 1e-9)
+  const tp = Object.fromEntries(live.turn.parts.map((p) => [p.bucket, p]))
+  assert.ok(Math.abs(tp.cacheRead.costCny - 0.228) < 1e-9)
+  assert.ok(Math.abs(tp.output.costCny - 0.152) < 1e-9)
+  assert.ok(Math.abs(live.turn.parts.reduce((n, p) => n + p.costCny, 0) - live.turn.costCny) < 1e-9, 'whole-round parts are not truncated with the 36-row step list')
+})
+
+test('0.9 sidebar dual donut: every-round bucket slices merge, keep bucket colors and reconcile with round total', async () => {
+  const fs = await import('node:fs')
+  const vm = await import('node:vm')
+  const path = await import('node:path')
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const clientSrc = fs.readFileSync(path.join(here, '..', 'client.js'), 'utf8')
+  const ReactStub = { createElement() { return null }, useEffect() {}, useState(v) { return [v, () => {}] }, useRef(v) { return { current: v } } }
+  const sandbox = { window: { __ModuleLoader__: { load(d) { sandbox.__def = d } }, addEventListener() {}, dispatchEvent() {} }, console, setTimeout, clearTimeout }
+  vm.runInNewContext(clientSrc, sandbox)
+  const plugin = sandbox.__def.factory((id) => (id === 'react' ? ReactStub : {}))
+  const { roundPartSlices, bucketColor } = plugin.__test
+  const r = roundPartSlices([
+    { bucket: 'cacheRead', label: '缓存读取', costCny: 0.2 },
+    { bucket: 'input', label: '输入', costCny: 0.05 },
+    { bucket: 'cacheRead', label: '缓存读取', costCny: 0.1 },
+    { bucket: 'output', label: '输出', costCny: 0.05 },
+  ], 0.5)
+  assert.ok(Math.abs(r.total - 0.5) < 1e-9)
+  const by = Object.fromEntries(r.parts.map((p) => [p.key, p]))
+  assert.ok(Math.abs(by.cacheRead.value - 0.3) < 1e-9)
+  assert.ok(Math.abs(by.input.value - 0.05) < 1e-9)
+  assert.ok(Math.abs(by.output.value - 0.05) < 1e-9)
+  assert.equal(by.input.color, bucketColor('input'))
+  assert.equal(by.cacheRead.color, bucketColor('cacheRead'))
+  assert.equal(by.output.color, bucketColor('output'))
+  assert.ok(Math.abs(r.parts.reduce((n, p) => n + p.value, 0) - 0.5) < 1e-9)
+  const withResidual = roundPartSlices([{ bucket: 'input', costCny: 0.2 }], 0.31)
+  const other = withResidual.parts.find((p) => p.key === 'other')
+  assert.ok(other, 'rounding / missing step details are absorbed into one residual slice')
+  assert.ok(Math.abs(other.value - 0.11) < 1e-9)
+  assert.ok(Math.abs(withResidual.parts.reduce((n, p) => n + p.value, 0) - 0.31) < 1e-9)
+  for (const text of ["data-round-pie': '1'", 'roundPie: true', 'roundPartSlices(rawParts, total)', '__test: { callColor, leafKeyOfClient, bucketColor, Donut, roundPartSlices }']) {
+    assert.ok(clientSrc.includes(text), 'client missing ' + text)
+  }
+})
+
+for (const [name, fn] of tests) {
+  await fn()
+  passed += 1
+  console.log('ok - ' + name)
+}
+console.log(`\n${passed} tests passed`)

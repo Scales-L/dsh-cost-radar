@@ -1,0 +1,26 @@
+# dsh-cost-guard：DSH Cost Guard（实时费用 + 费用瀑布 + 自动优化）。
+# 读取 dsh-cost-meter 的 ledger.json / 实时轨迹与 codex-cost-bridge 的 state.json、会话投影缓存：
+#   - 显示本轮（思考中）与整场会话的实时费用构成（代码中文化的工具类别，并把 Codex 原生调用并入类别图）；
+#   - 「本对话」「整天」两套费用瀑布（原本可能 → 逐项减少费用 → 实际花费）、机会清单与 30 天长期视角；
+#   - 自动优化：每 30 秒用 DSH 官方 toolResultPruner 修剪超大工具结果；上下文压力 ≥85% 且空闲时
+#     机会式调用 compaction.compactNow（预设可能拒绝，记录但不重试）；
+#   - 会话标签栏「DSH Cost Guard」页签（每 20 秒刷新；路由 /cost-guard/report）。
+# 不写账本/桥接文件；自动优化只调用 DSH 官方服务，由 DSH 自己写入会话修剪/压缩记录。
+#
+# 可选配置：
+#   config:
+#     contextWarnPct: 50            # 上下文提醒线（%）
+#     contextHardPct: 65            # 上下文强提醒线（%）
+#     contextTargetTokens: 250000   # 上下文瘦身的对照目标
+#     dailyBudgetCny: 30            # 日预算提醒线（CNY）
+#     reviewTargetRatio: 0.5        # 复核开销对照：实现侧花费的 50%
+#     taskTypes: {}                 # 可按 sessionId 覆盖任务类型 {key: review|docs|rules|fix|feat|other}
+#     autoOptimize: true            # 自动优化总开关
+#     autoPrune: true               # 自动修剪超大工具结果（官方 toolResultPruner）
+#     autoCompact: true             # 上下文压力高且空闲时机会式压缩（官方 compaction）
+#     autoCompactPct: 0.85          # 触发自动压缩的上下文压力阈值
+#     autoPruneEveryMs: 30000       # 自动修剪/检查周期（毫秒，最小 8000）
+#     autoCompactCooldownMs: 600000 # 同一会话自动压缩最小间隔（毫秒）
+- insert:
+    - id: dsh-cost-guard
+      name: 'dsh-cost-guard'
