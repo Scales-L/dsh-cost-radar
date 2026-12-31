@@ -177,6 +177,8 @@ window.__ModuleLoader__.load({
     const fmtMoney = (n) => `¥${(Number(n) || 0).toFixed(2)}`
     const fmtPct = (n) => `${(Number(n) || 0).toFixed(1)}%`
     const fmtCxMoney = (n) => { const v = Number(n) || 0; return `¥${v.toFixed(v !== 0 && Math.abs(v) < 0.01 ? 6 : 4)}` }
+    // Round totals use the same precision as the conversation footer: ¥x.xxx below ¥0.01, then ¥x.xxxx.
+    const fmtRoundMoney = (n) => { const v = Number(n) || 0; return `¥${v.toFixed(v !== 0 && Math.abs(v) < 0.01 ? 3 : 4)}` }
     // Download the full computed report (per-step parts, waterfalls, plugin audit,
     // optimizer state and settings snapshot) as a UTF-8 JSON file. Client-side only.
     const exportReport = (data, sessionId) => {
@@ -391,15 +393,16 @@ window.__ModuleLoader__.load({
           : steps.flatMap((st) => Array.isArray(st.parts) ? st.parts : [])
         round = roundPartSlices(rawParts, total)
       }
+      const totalMoney = props.roundPie && isTurn ? fmtRoundMoney : fmtCxMoney
       return h('div', { style: S.chartCard },
         h('div', { style: S.chartHead },
           h('div', null,
             h('div', { style: S.chartTitle }, props.title || '每步花费'),
             h('div', { style: S.chartSub }, isTurn ? `本轮总费用（已计费 ${fmtInt(live.turn.steps ?? steps.length)} 步 · 每步列出计费分桶，点开看饼图）` : `最近步骤（${Math.min(steps.length, limit)} 步 · 每步列出计费分桶，点开看饼图）`)),
-          h('div', { style: S.chartTotal }, fmtCxMoney(total))),
+          h('div', { style: S.chartTotal }, totalMoney(total))),
         steps.length
           ? h('div', { style: S.donutWrap },
-              h(Donut, { parts: slices, total, size: 132, centerValue: fmtCxMoney(total), centerSub: isTurn ? `第 ${live.turn.number ?? '—'} 轮` : '最近步骤', ariaLabel: '每步花费占比' }),
+              h(Donut, { parts: slices, total, size: 132, centerValue: totalMoney(total), centerSub: isTurn ? `第 ${live.turn.number ?? '—'} 轮` : '最近步骤', ariaLabel: '每步花费占比' }),
               h('div', { style: { ...S.legend, flex: '1 1 170px', minWidth: 0 } }, ...groups.map((g) => h('div', { key: g.key, style: S.legendRow, 'data-step-part': g.key },
                 h('span', { style: { ...S.legendDot, background: g.color } }),
                 h('span', { style: S.legendLabel, title: g.name }, g.name),
@@ -412,10 +415,10 @@ window.__ModuleLoader__.load({
                 h('div', null,
                   h('div', { style: S.chartTitle }, '本轮整轮 · 计费桶构成'),
                   h('div', { style: S.chartSub }, `汇总本轮全部 ${fmtInt(live.turn.steps ?? steps.length)} 步的已计费分桶，合计与上方本轮总费用一致。`)),
-                h('div', { style: S.chartTotal }, fmtCxMoney(round.total))),
+                h('div', { style: S.chartTotal }, fmtRoundMoney(round.total))),
               round.parts.length
                 ? h('div', { style: S.donutWrap },
-                    h(Donut, { parts: round.parts, total: round.total, size: 132, centerValue: fmtCxMoney(round.total), centerSub: '整轮构成', ariaLabel: '本轮整轮费用构成' }),
+                    h(Donut, { parts: round.parts, total: round.total, size: 132, centerValue: fmtRoundMoney(round.total), centerSub: '整轮构成', ariaLabel: '本轮整轮费用构成' }),
                     h('div', { style: { ...S.legend, flex: '1 1 170px', minWidth: 0 } }, ...round.parts.map((p) => h('div', { key: p.key, style: S.legendRow, 'data-round-part': p.key },
                       h('span', { style: { ...S.legendDot, background: p.color } }),
                       h('span', { style: S.legendLabel, title: p.label }, p.label),
@@ -780,7 +783,7 @@ window.__ModuleLoader__.load({
         children.push(h('div', { style: S.cards, key: 'cards' },
           h(Card, {
             title: `本轮消耗（${turnOpen ? `思考中 · 第 ${turnNo ?? '—'} 轮` : `空闲${turnNo ? ` · 第 ${turnNo} 轮` : ''}`}）`,
-            value: fmtCxMoney(live.turn?.costCny),
+            value: fmtRoundMoney(live.turn?.costCny),
             meta: [`已计费 ${fmtInt(live.turn?.calls)} 次 · ${fmtInt(live.turn?.steps)} 步`, turnOpen ? '进行中：每完成一次调用即入账（约 5 秒刷新）' : (live.turn?.hasData ? '当前空闲，显示最近一轮已计费消耗' : '当前空闲，本轮还没有已计费调用')],
           }),
           h(Card, { title: '已花费（本对话）', value: fmtMoney(p.spentTotal), meta: [`今日 ${fmtMoney(p.spentToday)} · ${fmtInt(s.calls)} 批调用`, `${p.type.label}${statusText ? ` · ${statusText}` : ''}`] }),

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
-import { buildLive, buildReport, buildWaterfall, classifyTask, collectSessions, leafKeyOf, localDayKey, peakStatus, predict, quantile, readProjections, stepCategoryLabel, summarizeParts } from '../lib/guard.js'
+import { buildLive, buildReport, buildWaterfall, classifyTask, collectSessions, exchangeRateOf, leafKeyOf, localDayKey, peakStatus, predict, quantile, readProjections, stepCategoryLabel, summarizeParts } from '../lib/guard.js'
 import { createReportHandler, fetchSessionTrajectory, REPORT_ROUTE, SETTINGS_ROUTE, normalizeSettings, createSettingsHandler, createToolGuard, setupPromptReview } from '../index.js'
 import { createAutoBook, estimateTokens, recordAuto, summarizeAuto } from '../lib/auto.js'
 
@@ -362,8 +362,8 @@ test('buildReport live + waterfall: baseline = actual + Σ saved, chain stays co
   assert.equal(r.live.available, true)
   assert.equal(r.live.turnOpen, true)
   assert.equal(r.live.lastTurn, 7)
-  assert.ok(Math.abs(r.live.session.costCny - 1.5) < 1e-9)
-  assert.ok(Math.abs(r.live.turn.costCny - 0.4) < 1e-9)
+  assert.ok(Math.abs(r.live.session.costCny - 1.5 * 6.5) < 1e-9, 'trajectory amounts are USD and use the ledger CNY rate')
+  assert.ok(Math.abs(r.live.turn.costCny - 0.4 * 6.5) < 1e-9)
   // whole-day waterfall (== legacy alias r.waterfall)
   const wfD = r.waterfalls.day
   assert.equal(r.waterfall, wfD)
@@ -551,7 +551,7 @@ test('HTTP handler: owner ok / non-owner 403 / bad id 400 / POST 405', async () 
   assert.equal(seenQuery.detail, 'full')
   assert.equal(seenQuery.displayCurrency, 'CNY')
   assert.equal(ok.json.live.available, true)
-  assert.ok(Math.abs(ok.json.live.session.costCny - 1.5) < 1e-9)
+  assert.ok(Math.abs(ok.json.live.session.costCny - 1.5 * 6.5) < 1e-9, 'report handler converts trajectory USD to CNY')
   assert.ok(Math.abs(ok.json.waterfall.actualCny - ok.json.today.totalCny) < 1e-9)
   assert.equal((await call(REPORT_ROUTE + '?id=session-a', 'GET', { principal: { kind: 'guest' } })).status, 403)
   assert.equal((await call(REPORT_ROUTE + '?id=bad%20id')).status, 400)
@@ -870,6 +870,42 @@ test('0.9 whole-round billing buckets: summarizeParts merges by bucket and turn.
   assert.ok(Math.abs(tp.cacheRead.costCny - 0.228) < 1e-9)
   assert.ok(Math.abs(tp.output.costCny - 0.152) < 1e-9)
   assert.ok(Math.abs(live.turn.parts.reduce((n, p) => n + p.costCny, 0) - live.turn.costCny) < 1e-9, 'whole-round parts are not truncated with the 36-row step list')
+})
+
+test('0.9 live trajectory is USD-based: CNY rate converts step, round and bucket amounts', async () => {
+  assert.equal(exchangeRateOf({ config: { currency: 'CNY', exchangeRate: 6.6621, fxRates: { USD: 1, CNY: 6.6621 } } }), 6.6621)
+  assert.equal(exchangeRateOf({ config: { currency: 'USD', exchangeRate: 1, fxRates: { USD: 1, CNY: 6.6621 } } }), 6.6621, 'CNY display rate must come from fxRates when cost-meter display currency is USD')
+  assert.equal(exchangeRateOf({ config: { currency: 'CNY', exchangeRate: 6.5 } }), 6.5)
+  const trajectory = {
+    cost: 0.000904674, apiCost: 0.000904674, totalSteps: 1, totalCalls: 1,
+    operationGroups: [{ kind: 'model', tools: [], cost: 0.000904674, calls: 1, steps: 1 }],
+    steps: [{
+      key: 't12-s1', turn: 12, step: 1, kind: 'model', tools: [], cost: 0.000904674, calls: 1,
+      rows: [
+        { bucket: 'cacheRead', tokens: 151808, rate: 0.003, cost: 0.000455424 },
+        { bucket: 'output', tokens: 620, rate: 0.6, cost: 0.000372 },
+        { bucket: 'input', tokens: 515, rate: 0.15, cost: 0.00007725 },
+      ],
+    }],
+  }
+  const raw = JSON.stringify(trajectory)
+  const range = 6.6621
+  const live = buildLive(trajectory, { turnOpen: false, lastTurnHint: 12, rate: range })
+  const expect = (usd) => usd * range
+  assert.ok(Math.abs(live.turn.costCny - expect(0.000904674)) < 1e-12, 'turn total is converted to CNY')
+  assert.ok(Math.abs(live.turn.partsCny - expect(0.000904674)) < 1e-12)
+  assert.ok(Math.abs(live.session.costCny - expect(0.000904674)) < 1e-12)
+  const parts = Object.fromEntries(live.turn.parts.map((p) => [p.bucket, p.costCny]))
+  assert.ok(Math.abs(parts.cacheRead - expect(0.000455424)) < 1e-12)
+  assert.ok(Math.abs(parts.output - expect(0.000372)) < 1e-12)
+  assert.ok(Math.abs(parts.input - expect(0.00007725)) < 1e-12)
+  assert.ok(Math.abs(parts.cacheRead + parts.output + parts.input - live.turn.costCny) < 1e-12)
+  assert.ok(Math.abs(live.turn.stepList[0].costCny - expect(0.000904674)) < 1e-12)
+  assert.equal(JSON.stringify(trajectory), raw, 'the shared trajectory snapshot is not mutated')
+  assert.ok(Math.abs(live.turn.costCny - 0.006027) < 1e-5, 'turn 12 matches the native footer ¥0.006')
+
+  const report = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, trajectory } })
+  assert.ok(Math.abs(report.live.turn.costCny - 0.000904674 * 6.5) < 1e-12, 'buildReport applies the ledger rate automatically')
 })
 
 test('0.9 sidebar dual donut: every-round bucket slices merge, keep bucket colors and reconcile with round total', async () => {
