@@ -584,7 +584,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
           flag('自动修剪超大工具结果', eff('autoPrune')),
           flag('自动压缩上下文', eff('autoCompact')),
-          flag('提示词最终审查', eff('autoPromptReview')),
+          flag('收尾前检查', eff('autoPromptReview')),
           flag('无效调用拦截', eff('autoCallGuard'))),
         h('div', { style: S.autoTotals },
           h('div', { style: S.autoStat },
@@ -608,10 +608,10 @@ window.__ModuleLoader__.load({
               h('span', { style: { ...S.itemNote, textAlign: 'right', whiteSpace: 'nowrap' } }, x.kind === 'prune' && x.ok ? `−${fmtTok(x.tokensSaved)} tok` : (x.kind === 'compact' ? (x.ok ? '已压缩' : '跳过') : (x.kind === 'guard' && x.ok ? `≈减少费用 ${fmtMoney(x.avoidedCny || 0)}` : ''))))))
           : h('div', { style: S.empty },
               on
-                ? `目前没有需要自动处理的项。${diag ? `已探测到：工具结果修剪 ${diag.hasPruner ? '可用' : '不可用'} · 自动压缩 ${diag.hasCompaction ? '可用' : '不可用'} · 工具拦截 ${diag.hasToolGuard ? '已注册' : '未注册'} · 提示词审查 ${diag.hasPromptReview ? '已注册' : '未注册'}${diag.hasSession ? '' : ' · 会话对象未暴露'}` : ''}`
+                ? `目前没有需要自动处理的项。${diag ? `已探测到：工具结果整理 ${diag.hasPruner ? '可用' : '不可用'} · 自动压缩 ${diag.hasCompaction ? '可用' : '不可用'} · 调用拦截 ${diag.hasToolGuard ? '已启用' : '未启用'} · 收尾前检查 ${diag.hasPromptReview ? '已启用' : '未启用'}${diag.hasSession ? '' : ' · 会话对象未暴露'}` : ''}`
                 : '自动优化已关闭，可在上方设置里重新开启。'),
         a.lastError ? h('div', { style: S.itemNote }, `最近一次自动优化提示：${a.lastError}`) : null,
-        h('div', { style: S.formula }, '自动优化只调用 DSH 官方服务与钩子：toolResultPruner.pruneSession（可逆替换历史超大工具结果）、compaction.compactNow（预设拒绝即跳过）、systemPrompt.section（注入最终审查守则）、tools/pre-execute（拦截空命令与连续相同参数调用，返回 deny）。不调用模型、不改账本；每条动作实时记在上面列表里。'))
+        h('div', { style: S.formula }, '自动优化通过 DSH 提供的能力执行：整理过大的历史工具结果，在会话空闲且上下文压力达到阈值时压缩上下文，在调用前拦截空命令与连续相同参数调用。以上动作不调用模型，每条记录都会显示在上方列表中。'))
     }
 
     function SettingsPanel(props) {
@@ -640,10 +640,10 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'space-between' } },
           h('b', { style: { fontSize: '13.5px' } }, 'DSH Cost Radar · 设置'),
           h('button', { type: 'button', style: S.buttonMini, onClick: props.onClose }, '收起设置')),
-        CB('autoOptimize', '总开关：自动优化', '关闭后下面的修剪 / 压缩 / 提示词审查 / 无效调用拦截全部暂停'),
+        CB('autoOptimize', '总开关：自动优化', '关闭后，以下整理、压缩、收尾检查与无效调用拦截全部暂停'),
         CB('autoPrune', '自动修剪超大工具结果', '达到阈值的工具结果做可逆裁剪，减少缓存重读'),
         CB('autoCompact', '自动压缩上下文', '上下文压力 ≥ 阈值且会话空闲时调用官方压缩；被预设拒绝即跳过'),
-        CB('autoPromptReview', '提示词最终审查', '在每个会话的系统提示词末尾自动注入固定「费用与效率守则」，提醒开工前读任务单、同参不重调、收尾精简输出'),
+        CB('autoPromptReview', '收尾前检查', '在会话收尾前检查是否出现无效或重复调用，帮助减少不必要的步骤；不调用模型，可随时关闭'),
         CB('autoCallGuard', '无效调用拦截', '空命令立即拦截；相同工具+相同参数连续调用：只读第 2 次、其他第 3 次直接拒绝执行'),
         h('label', { style: S.setRow },
           h('span', { style: { fontWeight: 600 } }, '自动压缩触发阈值'),
@@ -652,7 +652,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
           h('button', { type: 'button', style: S.buttonPrimary, onClick: save, disabled: saving }, saving ? '保存中…' : '保存设置'),
           msg ? h('span', { style: { ...S.itemNote, color: msg.startsWith('保存失败') ? C.danger : C.good } }, msg) : null),
-        h('div', { style: S.formula }, '设置保存在本机 DSH 数据目录的 storages/dsh-cost-guard/settings.json；只影响 DSH Cost Radar 自己的自动动作，不会修改 cost-meter 或桥接插件。'))
+        h('div', { style: S.formula }, '设置保存在本机 DSH 数据目录的 storages/dsh-cost-guard/settings.json；仅影响 DSH Cost Radar 自身的自动优化，不修改其他插件的设置或数据。'))
     }
 
     // Merge Codex native usage into the tool/category composition as its own slice.
@@ -790,7 +790,7 @@ window.__ModuleLoader__.load({
         const turnOpen = !!live.turnOpen
         const turnNo = live.turn?.number ?? live.lastTurn
 
-        children.push(h('div', { style: S.note, key: 'note' }, '数字由插件根据 DSH 会话日志和价格表自行计算，不依赖 cost-meter 的账本或接口：本轮消耗在思考中每完成一次调用就计入，上下文占用按 DSH 口径。费用瀑布只统计插件实际优化（billion-context 上下文压缩、dsh-batch-tool-calls 批量工具调用、dsh-cost-radar 自动修剪/压缩/拦截无效调用），不把平台自动的缓存命中、峰谷价差算成优化收益；Codex 原生调用已作为独立类别并入本会话与今日构成。金额均为本地估算，带「预计」的是假设性对照口径，不是账单。'))
+        children.push(h('div', { style: S.note, key: 'note' }, '金额由插件根据 DSH 会话日志与价格表在本地计算：每完成一次调用即计入本轮，上下文占用按 DSH 口径。费用瀑布只统计可归因的优化（上下文压缩、批量工具调用、工具结果整理与无效调用拦截），不把平台自动缓存命中与峰谷价差计为优化收益；Codex 原生调用作为独立类别并入本会话与今日构成。金额均为本地估算，带「预计」的项是假设性对照，不是账单。'))
 
         children.push(h('div', { style: S.cards, key: 'cards' },
           h(Card, {
@@ -830,7 +830,7 @@ window.__ModuleLoader__.load({
                     totalCny: merged.total,
                     categories: merged.list,
                     empty: '本会话还没有已计费的调用。',
-                    hint: `DSH 部分由插件按会话日志和同一份价格表自算（与 cost-meter「费用」页签口径对齐）；Codex 部分来自 codex-cost-bridge 的会话归因（共 ${fmtInt(cx.total?.calls || 0)} 批）。`,
+                    hint: `DSH 部分由插件按会话日志与价格表计算；Codex 部分来自 dsh-codexserver-cost-bridge 的会话归因（共 ${fmtInt(cx.total?.calls || 0)} 批）。`,
                   })
                 : h(FeeBars, { key: 'sessionBars', title: '本会话费用构成（含 Codex）', sub: sessSub, totalCny: 0, categories: [], empty: '本会话还没有已计费的调用。', hint: 'DSH 与 Codex 都没有已记账的调用。' })
             })(),
@@ -916,7 +916,7 @@ window.__ModuleLoader__.load({
         }
 
         // ---- 自动优化 ----
-        children.push(h(Fold, { key: 'secAuto', title: '自动优化（插件自动执行）', sub: '修剪超大工具结果 · 空闲时自动压缩 · 提示词最终审查 · 拦截无效与重复调用', ...fold('auto') },
+        children.push(h(Fold, { key: 'secAuto', title: '自动优化（插件自动执行）', sub: '整理超大工具结果 · 空闲时自动压缩 · 收尾前检查 · 拦截无效与重复调用', ...fold('auto') },
           h(AutoPanel, { auto: data.auto, settings: data.settings || {} })))
 
         // ---- 可执行建议 ----

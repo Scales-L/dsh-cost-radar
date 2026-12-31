@@ -156,7 +156,7 @@ test('buildReport async: expected optimization ledger values', async () => {
   assert.ok(Math.abs(byOwner['dsh-batch-tool-calls（批量工具调用）'].savedCny - 1.58) < 1e-9)
   assert.ok(!byOwner['DeepSeek 自动上下文缓存（平台）'])
   assert.ok(byOwner['dsh-cost-radar（本插件，自动）'])
-  assert.ok(byOwner['codex-cost-bridge（归因桥接，自动）']?.support)
+  assert.ok(byOwner['dsh-codexserver-cost-bridge（归因桥接，自动）']?.support)
   // plugin audit: quantified savings per plugin + qualitative notes for other installed plugins
   const pa = Object.fromEntries(r.pluginAudit.items.map((p) => [p.name, p]))
   assert.equal(pa['billion-context'].status, 'quantified')
@@ -619,7 +619,7 @@ test('wiring: guard owns the Codex view; bridge withdraws its standalone view wh
   assert.ok(guardClient.includes("title: '实时消耗'"))
   assert.ok(guardClient.includes('本轮消耗 · 第 '))
   assert.ok(guardClient.includes('已装插件 · 费用评估'))
-  assert.ok(guardClient.includes('插件实际优化'))
+  assert.ok(guardClient.includes('费用瀑布只统计可归因的优化'))
   assert.ok(!guardClient.includes('缓存命中红利'), 'platform cache savings must not be listed')
   assert.ok(!guardClient.includes('谷时运行红利'), 'peak/off-peak price savings must not be listed')
   assert.ok(!guardClient.includes('预计本会话总花费'))
@@ -1021,7 +1021,7 @@ test('0.10 package rename: unscoped dsh-cost-radar in package/bundle/client/loca
   const here = path.dirname(fileURLToPath(import.meta.url))
   const pkg = JSON.parse(fs.readFileSync(path.join(here, '..', 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-cost-radar')
-  assert.equal(pkg.version, '0.10.1')
+  assert.equal(pkg.version, '0.10.2')
   assert.ok(pkg.homepage.includes('github.com/Scales-L/dsh-cost-radar'))
   assert.ok(pkg.repository.url.includes('github.com/Scales-L/dsh-cost-radar.git'))
   const patch = fs.readFileSync(path.join(here, '..', 'cordis.patch.yml'), 'utf8')
@@ -1035,7 +1035,7 @@ test('0.10 package rename: unscoped dsh-cost-radar in package/bundle/client/loca
   const zh = fs.readFileSync(path.join(here, '..', 'locale', 'zh.json'), 'utf8')
   const en = fs.readFileSync(path.join(here, '..', 'locale', 'en.json'), 'utf8')
   assert.ok(zh.includes('"title":"DSH Cost Radar"'))
-  assert.ok(en.includes('"title":"Cost Radar"'))
+  assert.ok(en.includes('"title":"DSH Cost Radar"'))
 
   const legacy = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState, projections, profileDeps: { 'dsh-cost-guard': '1' } } })
   const legacyBy = Object.fromEntries(legacy.pluginAudit.items.map((p) => [p.name, p]))
@@ -1100,6 +1100,31 @@ test('0.10 self cost engine: peak/off-peak pricing, seeded-session filter, bundl
   assert.ok(loaded.prices.models.x, 'custom pricing file takes precedence')
   assert.equal(await loadSelfPricing(tmp, cache), loaded, 'unchanged pricing file is cached')
   await fs.rm(tmp, { recursive: true, force: true })
+})
+
+test('0.10.2 public copy: formal product wording, bridge integration named, internal mechanism wording absent', async () => {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const root = path.join(here, '..')
+  const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8')
+  const pkg = JSON.parse(read('package.json'))
+  const docs = {
+    'README.md': read('README.md'),
+    'package.json': pkg.description,
+    'locale/zh.json': read('locale/zh.json'),
+    'locale/en.json': read('locale/en.json'),
+    'client.js': read('client.js'),
+    'cordis.patch.yml': read('cordis.patch.yml'),
+  }
+  for (const [name, text] of Object.entries(docs)) {
+    for (const term of ['cost-meter', '提示词', '注入', '审查']) {
+      assert.ok(!text.includes(term), `${name} must not mention ${term}`)
+    }
+  }
+  assert.ok(docs['README.md'].includes('dsh-codexserver-cost-bridge'))
+  assert.ok(pkg.description.includes('dsh-codexserver-cost-bridge'))
+  assert.ok(docs['README.md'].includes('0.10.2'))
 })
 
 for (const [name, fn] of tests) {

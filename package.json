@@ -1,8 +1,8 @@
 {
   "name": "dsh-cost-radar",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "type": "module",
-  "description": "DSH Cost Radar：根据 DSH 会话日志与价格表自行计算实时费用，用卡片、环形图与条形图显示本轮/每步花费/整场会话费用构成（工具类别含 Codex 原生调用）、今日按会话与 Codex 构成；右侧栏双环形图面板（上方显示当前单步花费：最近一步做了什么调用与消耗多少；下方累计本轮第 1 至第 N 步的整轮计费桶）；本对话/整天两套费用瀑布（只算插件实际优化）、机会折叠块、插件费用评估；自动修剪超大工具结果、空闲时机会式压缩、拦截空命令与重复调用、注入最终审查提示词，并提供多选项设置。不读也不写 cost-meter 账本；cost-meter 缺失时仍可独立计算。",
+  "description": "DSH Cost Radar：DeepSeek Harness 的实时费用与费用优化插件。根据 DSH 会话日志与价格表在本地计算单步、本轮和整场会话的费用构成，提供右侧栏双环形图、费用瀑布、优化空间、长期视角、已装插件费用评估与报表导出；支持自动整理工具结果、空闲时压缩上下文和拦截无效调用。可选联动 dsh-codexserver-cost-bridge，汇总 Codex 原生用量。金额均为本地估算。",
   "license": "MIT",
   "author": "Scales-L",
   "homepage": "https://github.com/Scales-L/dsh-cost-radar#readme",
