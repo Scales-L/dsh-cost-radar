@@ -791,7 +791,11 @@ window.__ModuleLoader__.load({
         const turnOpen = !!live.turnOpen
         const turnNo = live.turn?.number ?? live.lastTurn
 
-        children.push(h('div', { style: S.note, key: 'note' }, '金额由插件根据 DSH 会话日志与价格表在本地计算：每完成一次调用即计入本轮，上下文占用按 DSH 口径。费用瀑布只统计可归因的优化（上下文压缩、批量工具调用、工具结果整理与无效调用拦截），不把平台自动缓存命中与峰谷价差计为优化收益；Codex 原生调用作为独立类别并入本会话与今日构成。金额均为本地估算，带「预计」的项是假设性对照，不是账单。'))
+        const quantified = (data.pluginAudit?.items || []).filter((x) => x.status === 'quantified').map((x) => x.label)
+        const auditNote = quantified.length
+          ? `费用瀑布只统计这台电脑实际安装且可量化的优化（${quantified.join('、')}），不把未安装插件、平台自动缓存命中与峰谷价差计为优化收益。`
+          : '费用瀑布只统计这台电脑实际安装且可量化的优化；当前没有检测到能带来可量化优化收益的已装插件，因此优化收益为 ¥0，未安装插件、平台自动缓存命中与峰谷价差均不计入。'
+        children.push(h('div', { style: S.note, key: 'note' }, `金额由插件根据本机会话日志与本机价格表在本地计算：每完成一次调用即计入本轮，上下文占用按 DSH 口径。${auditNote} Codex 原生调用作为独立类别并入本会话与今日构成。金额均为本地估算，带「预计」的项是假设性对照，不是账单。`))
 
         children.push(h('div', { style: S.cards, key: 'cards' },
           h(Card, {
@@ -841,8 +845,8 @@ window.__ModuleLoader__.load({
         // ---- 费用瀑布（本对话 / 整天） ----
         children.push(h(Fold, { key: 'secWf', title: '费用瀑布', sub: '原本可能 → 逐项减少费用 → 实际花费', ...fold('wf') },
           h('div', { style: S.grid2 },
-            h(WaterfallCard, { key: 'wfSession', wf: wfs.session, title: '本对话费用瀑布', sub: '只看这一个会话：原本可能 = 本对话实际花费 + 插件在本对话优化收益的估算（顺序：上下文压缩 → 批量工具调用 → 拦截无效调用 → 自动修剪）', actualLabel: '实际花费（本对话）', empty: '本对话没有可量化的插件优化收益（或花费为 0），暂时画不出瀑布。' }),
-            h(WaterfallCard, { key: 'wfDay', wf: wfs.day, title: '整天费用瀑布（今日）', sub: '看今天全天（DSH + Codex 全部会话）：原本可能 = 今日合计 + 各插件今日优化收益估算（顺序：上下文压缩 → 批量工具调用 → 拦截无效调用 → 自动修剪）', actualLabel: '实际花费（今日合计）', empty: '今天还没有可量化的插件优化收益或花费。' }))))
+            h(WaterfallCard, { key: 'wfSession', wf: wfs.session, title: '本对话费用瀑布', sub: '只看这一个会话：原本可能 = 本对话实际花费 + 本机已安装且可量化的插件在本对话带来的优化收益（未安装的插件不计）', actualLabel: '实际花费（本对话）', empty: '本对话没有可量化的本机插件优化收益（或花费为 0），暂时画不出瀑布。' }),
+            h(WaterfallCard, { key: 'wfDay', wf: wfs.day, title: '整天费用瀑布（今日）', sub: '看今天全天（DSH + Codex 全部会话）：原本可能 = 今日合计 + 本机已安装且可量化的插件今日优化收益（未安装的插件不计）', actualLabel: '实际花费（今日合计）', empty: '今天还没有可量化的本机插件优化收益或花费。' }))))
 
         // ---- 今日花费构成（按会话 & Codex） ----
         children.push(h(Fold, { key: 'secToday', title: '今日花费构成（按会话 & Codex）', sub: 'DSH 各会话 + Codex 原生调用', ...fold('today') },

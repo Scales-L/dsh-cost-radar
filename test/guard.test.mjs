@@ -4,7 +4,7 @@ import zlib from 'node:zlib'
 import { buildLive, buildReport, buildWaterfall, classifyTask, collectSessions, exchangeRateOf, leafKeyOf, localDayKey, peakStatus, predict, quantile, readProjections, stepCategoryLabel, summarizeParts } from '../lib/guard.js'
 import { createReportHandler, fetchSessionTrajectory, REPORT_ROUTE, SETTINGS_ROUTE, normalizeSettings, createSettingsHandler, createToolGuard, setupPromptReview } from '../index.js'
 import { createAutoBook, estimateTokens, recordAuto, summarizeAuto } from '../lib/auto.js'
-import { defaultPricing, loadSelfPricing, parseSessionEvents, quoteUsage } from '../lib/selfcost.js'
+import { defaultPricing, isPeakAt, loadSelfPricing, parseSessionEvents, quoteUsage, unitPrices } from '../lib/selfcost.js'
 
 let passed = 0
 const tests = []
@@ -668,7 +668,7 @@ test('wiring: guard owns the Codex view; bridge withdraws its standalone view wh
   assert.ok(guardClient.includes("title: '实时消耗'"))
   assert.ok(guardClient.includes('本轮消耗 · 第 '))
   assert.ok(guardClient.includes('已装插件 · 费用评估'))
-  assert.ok(guardClient.includes('费用瀑布只统计可归因的优化'))
+  assert.ok(guardClient.includes('费用瀑布只统计这台电脑实际安装且可量化的优化'))
   assert.ok(!guardClient.includes('缓存命中红利'), 'platform cache savings must not be listed')
   assert.ok(!guardClient.includes('谷时运行红利'), 'peak/off-peak price savings must not be listed')
   assert.ok(!guardClient.includes('预计本会话总花费'))
@@ -1074,7 +1074,7 @@ test('0.10 package rename: unscoped dsh-cost-radar in package/bundle/client/loca
   const here = path.dirname(fileURLToPath(import.meta.url))
   const pkg = JSON.parse(fs.readFileSync(path.join(here, '..', 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-cost-radar')
-  assert.equal(pkg.version, '0.11.1')
+  assert.equal(pkg.version, '0.12.0')
   assert.ok(pkg.homepage.includes('github.com/Scales-L/dsh-cost-radar'))
   assert.ok(pkg.repository.url.includes('github.com/Scales-L/dsh-cost-radar.git'))
   const patch = fs.readFileSync(path.join(here, '..', 'cordis.patch.yml'), 'utf8')
@@ -1121,10 +1121,12 @@ test('0.10 self cost engine: peak/off-peak pricing, seeded-session filter, bundl
     prices: { models: { m: { cacheHit: 0.1, cacheMiss: 1, output: 2, cacheWrite: 1, offPeak: { cacheHit: 0.1, cacheMiss: 1, output: 2 }, peak: { cacheHit: 0.2, cacheMiss: 2, output: 4 } } } },
   }
   const usage = { inputTokens: 1000000, outputTokens: 1000000, cacheReadTokens: 1000000 }
-  const off = quoteUsage(cfg, 'p', 'm', usage, Date.UTC(2026, 0, 1, 5))
-  const peak = quoteUsage(cfg, 'p', 'm', usage, Date.UTC(2026, 0, 1, 2))
+  const off = quoteUsage(cfg, 'p', 'm', usage, Date.UTC(2026, 8, 3, 5))
+  const peak = quoteUsage(cfg, 'p', 'm', usage, Date.UTC(2026, 8, 3, 2))
   assert.ok(Math.abs(off.costUsd - 3.1) < 1e-9, 'off-peak: 0.1 + 1 + 2 USD')
   assert.ok(Math.abs(peak.costUsd - 6.2) < 1e-9, 'peak doubles input/output/cache prices')
+  const legacy = quoteUsage(cfg, 'p', 'm', usage, Date.UTC(2026, 0, 1, 2))
+  assert.ok(Math.abs(legacy.costUsd - 3.1) < 1e-9, 'before the peak/off-peak era the base rates apply')
   assert.deepEqual(off.rows.map((r) => r.bucket), ['cacheRead', 'input', 'output'])
   assert.ok(off.priced && peak.priced)
 
@@ -1178,6 +1180,160 @@ test('0.10.2 public copy: formal product wording, bridge integration named, inte
   assert.ok(docs['README.md'].includes('dsh-codexserver-cost-bridge'))
   assert.ok(pkg.description.includes('dsh-codexserver-cost-bridge'))
   assert.ok(docs['README.md'].includes('0.10.2'))
+})
+
+test('self pricing: CNY and USD tables use the local currency basis and exchange rate without double conversion', () => {
+  const at = Date.UTC(2027, 0, 1, 12, 0, 0)
+  const usage = { inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 1_000_000, cacheWriteTokens: 1_000_000, reasoningTokens: 0 }
+  const deepseekOff = { cacheHit: 0.02, cacheMiss: 1, cacheWrite: 1, output: 4 }
+  const cnyPrices = { currency: 'CNY', models: { 'DeepSeek V4.1 Flash': { ...deepseekOff, offPeak: { ...deepseekOff }, peak: { cacheHit: 0.04, cacheMiss: 2, cacheWrite: 2, output: 8 } } } }
+  const usdPrices = { currency: 'USD', models: { 'deepseek-v4.1-flash': { cacheHit: 0.02, cacheMiss: 1, cacheWrite: 1, output: 4 } } }
+  const cnyCfg = { currency: 'CNY', exchangeRate: 6.8, peakEnabled: false, prices: cnyPrices }
+  const usdCfg = { currency: 'USD', exchangeRate: 6.8, peakEnabled: false, prices: usdPrices }
+  const qCny = quoteUsage(cnyCfg, 'deepseek-account', 'DeepSeek V4.1 Flash', usage, at)
+  assert.ok(qCny.priced)
+  assert.ok(Math.abs(qCny.costUsd - 6.02 / 6.8) < 1e-9, `CNY table must not be multiplied by FX: ${qCny.costUsd}`)
+  const qUsd = quoteUsage(usdCfg, 'deepseek-account', 'DeepSeek V4.1 Flash', usage, at)
+  assert.ok(Math.abs(qUsd.costUsd - 6.02) < 1e-9)
+  const uCny = unitPrices(cnyCfg, '', 'deepseek-v4.1-flash', at)
+  assert.ok(Math.abs(uCny.input - 1) < 1e-9 && Math.abs(uCny.cacheRead - 0.02) < 1e-9 && Math.abs(uCny.output - 4) < 1e-9)
+  const uUsd = unitPrices(usdCfg, '', 'deepseek-v4.1-flash', at)
+  assert.ok(Math.abs(uUsd.input - 6.8) < 1e-9 && Math.abs(uUsd.output - 27.2) < 1e-9)
+  // A CNY table may carry a regional `cny` block; flat USD entries stay USD.
+  const regional = unitPrices({ currency: 'CNY', exchangeRate: 7, peakEnabled: false, prices: { currency: 'CNY', models: {
+    m: { cacheHit: 9, cacheMiss: 9, output: 9, cny: { cacheHit: 0.1, cacheMiss: 1, output: 2 } },
+    flat: { cacheHit: 0.1, cacheMiss: 1, output: 2, billingMode: 'flat' },
+  } } }, '', 'm', at)
+  assert.ok(Math.abs(regional.input - 1) < 1e-9 && Math.abs(regional.output - 2) < 1e-9)
+  const flat = unitPrices({ currency: 'CNY', exchangeRate: 7, peakEnabled: false, prices: { currency: 'CNY', models: { flat: { cacheHit: 0.1, cacheMiss: 1, output: 2, billingMode: 'flat' } } } }, '', 'flat', at)
+  assert.ok(Math.abs(flat.input - 7) < 1e-9)
+  // The screenshot case: 2529 input + 10624 cache reads + 36 output at ¥1 / ¥0.02 / ¥4 per million.
+  const shot = quoteUsage(cnyCfg, 'deepseek-account', 'DeepSeek V4.1 Flash', { inputTokens: 2529, cacheReadTokens: 10624, cacheWriteTokens: 0, outputTokens: 36 }, at)
+  const shotCny = shot.costUsd * 6.8
+  const shotExpected = (2529 * 1 + 10624 * 0.02 + 36 * 4) / 1_000_000
+  assert.ok(Math.abs(shotCny - shotExpected) < 1e-12, `screenshot quote should be ≈¥0.0029, got ${shotCny}`)
+})
+
+test('peak phase: weekends, UTC+8 holidays, UTC-weekdays schedule and peak unit prices', () => {
+  const cfg = { peakEnabled: true, peakEffectiveAt: '2020-01-01T00:00:00Z', currency: 'CNY', exchangeRate: 7,
+    prices: { currency: 'CNY', models: { m: { cacheHit: 0.02, cacheMiss: 1, output: 4, offPeak: { cacheHit: 0.02, cacheMiss: 1, output: 4 }, peak: { cacheHit: 0.04, cacheMiss: 2, output: 8 } } } } }
+  assert.equal(isPeakAt(cfg, Date.UTC(2027, 0, 1, 1, 30)), true, 'Friday 09:30 Beijing is peak')
+  assert.equal(isPeakAt(cfg, Date.UTC(2027, 0, 2, 1, 30)), false, 'Saturday is off-peak by default')
+  assert.equal(isPeakAt({ ...cfg, peakHolidays: ['2027-01-01'] }, Date.UTC(2026, 11, 31, 17, 30)), false, 'DeepSeek schedule uses the Beijing date for holidays')
+  assert.equal(isPeakAt({ ...cfg, peakSchedule: 'utc-weekdays', peakHolidays: [] }, Date.UTC(2026, 11, 31, 1, 30)), true)
+  assert.equal(isPeakAt({ ...cfg, peakSchedule: 'utc-weekdays', peakHolidays: ['2026-12-31'] }, Date.UTC(2026, 11, 31, 1, 30)), false)
+  assert.equal(isPeakAt({ ...cfg, peakEnabled: false }, Date.UTC(2027, 0, 1, 1, 30)), false)
+  const peakQuote = quoteUsage(cfg, '', 'm', { inputTokens: 1_000_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }, Date.UTC(2027, 0, 1, 1, 30))
+  assert.ok(Math.abs(peakQuote.costUsd * 7 - 2) < 1e-9, 'peak cache-miss price is ¥2/M')
+  const offQuote = quoteUsage(cfg, '', 'm', { inputTokens: 1_000_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 }, Date.UTC(2027, 0, 2, 1, 30))
+  assert.ok(Math.abs(offQuote.costUsd * 7 - 1) < 1e-9, 'weekend uses the off-peak price')
+})
+
+test('price parity: multipliers, long-context tier, base-vs-offPeak and CNY deepseek-peak tables', () => {
+  const usage = { inputTokens: 1_000_000, cacheReadTokens: 1_000_000, cacheWriteTokens: 0, outputTokens: 1_000_000 }
+  const peakAt = Date.UTC(2026, 8, 3, 2)
+  const multiplied = {
+    currency: 'USD', exchangeRate: 7, peakEnabled: true, peakEffectiveAt: '2020-01-01T00:00:00Z',
+    peakWindows: [{ start: 1, end: 4 }], peakHolidays: [],
+    prices: { models: { m: { cacheHit: 1, cacheMiss: 2, output: 4, offPeak: { cacheHit: 1, cacheMiss: 2, output: 4 }, peak: { cacheHit: 2, cacheMiss: 4, output: 8 }, multiplier: 2 } } },
+  }
+  const qMult = quoteUsage(multiplied, '', 'm', usage, peakAt)
+  // Peak tier (2/4/8) × multiplier 2 → cacheRead 4 + input 8 + output 16.
+  assert.ok(Math.abs(qMult.costUsd - 28) < 1e-9, `multiplier must scale each billed bucket, got ${qMult.costUsd}`)
+  const sep = structuredClone(multiplied)
+  sep.prices.models.m = { ...sep.prices.models.m, separateMultipliers: true, multipliers: { 'peak.output': 3, 'peak.cacheMiss': 1, 'peak.cacheHit': 1 } }
+  const qSep = quoteUsage(sep, '', 'm', usage, peakAt)
+  assert.ok(Math.abs(qSep.costUsd - (2 + 4 + 24)) < 1e-9, 'separate multipliers apply per tier field')
+  // Long-context threshold uses input + cacheRead + cacheWrite, like the host.
+  const longCtx = {
+    currency: 'USD', exchangeRate: 7, peakEnabled: false,
+    prices: { models: { m: { cacheHit: 1, cacheMiss: 10, output: 20, longContext: { aboveInputTokens: 1000, cacheHit: 0.5, cacheMiss: 5, output: 10 } } } },
+  }
+  const qLong = quoteUsage(longCtx, '', 'm', { inputTokens: 600, cacheReadTokens: 600, cacheWriteTokens: 0, outputTokens: 1000 }, Date.now())
+  assert.ok(Math.abs(qLong.costUsd - (600 * 0.5 + 600 * 5 + 1000 * 10) / 1_000_000) < 1e-12)
+  // With peak pricing disabled or not yet effective the base tier applies; offPeak is not selected.
+  const gated = {
+    currency: 'USD', exchangeRate: 7, peakEffectiveAt: '2030-01-01T00:00:00Z',
+    peakWindows: [{ start: 1, end: 4 }], peakHolidays: [],
+    prices: { models: { m: { cacheHit: 0.1, cacheMiss: 1, output: 2, offPeak: { cacheHit: 0.2, cacheMiss: 2, output: 4 } } } },
+  }
+  assert.ok(Math.abs(quoteUsage({ ...gated, peakEnabled: false }, '', 'm', usage, peakAt).costUsd - 3.1) < 1e-9)
+  assert.ok(Math.abs(quoteUsage({ ...gated, peakEnabled: true }, '', 'm', usage, peakAt).costUsd - 3.1) < 1e-9)
+  // A CNY table entry using deepseek-peak billing is denominated in CNY even without a cny block.
+  const cnyDeep = { currency: 'CNY', exchangeRate: 7, peakEnabled: false, prices: { currency: 'CNY', models: { m: { cacheHit: 0.1, cacheMiss: 1, output: 2, billingMode: 'deepseek-peak' } } } }
+  assert.ok(Math.abs(quoteUsage(cnyDeep, '', 'm', usage, Date.now()).costUsd - 3.1 / 7) < 1e-9)
+})
+
+test('machine-local plugin accounting: absent compression/batch plugins yield no savings; unit prices follow the local price table', async () => {
+  const at = new Date(2027, 0, 1, 12, 0, 0).getTime()
+  const day = localDayKey(at)
+  const localLedger = {
+    config: { currency: 'CNY', symbol: '¥', exchangeRate: 7, peakEnabled: false, prices: { currency: 'CNY', models: { 'DeepSeek V4.1 Flash': {
+      cacheHit: 0.02, cacheMiss: 1, cacheWrite: 1, output: 8,
+      offPeak: { cacheHit: 0.02, cacheMiss: 1, cacheWrite: 1, output: 8 },
+      peak: { cacheHit: 0.02, cacheMiss: 1, cacheWrite: 1, output: 8 },
+    } } } },
+    days: { [day]: { date: day, costCny: 10, calls: 10, attempts: {}, sessions: [
+      { id: 'session-local', title: '本机算费测试', costCny: 10, calls: 10, input: 1_000_000, output: 1_000_000, cacheRead: 5_000_000, cacheWrite: 0, reasoning: 0, byProviderModel: { 'deepseek-account:DeepSeek V4.1 Flash': { costCny: 10 } } },
+    ] } },
+  }
+  const proj = new Map([['session-local', { sessionId: 'session-local', contextUsed: 1_000_000, contextRaw: 2_000_000, contextWindow: 4_000_000, turns: 1, turnSteps: [10], steps: 10, multiToolSteps: 0, avoidedSteps: 2 }]])
+  const base = { ledger: localLedger, bridgeState: { version: 2, sessions: {} }, projections: proj }
+  const bare = await buildReport({ sessionId: 'session-local', nowMs: at, deps: { ...base, profileDeps: {} } })
+  assert.equal(bare.sessionItems.length, 0, 'no installed compression/batch plugins → no plugin savings')
+  assert.equal(bare.dayItems.filter((i) => i.key !== 'self').length, 0, 'only the always-zero self-cost row may remain')
+  assert.ok(!bare.pluginAudit.items.some((i) => i.name === 'billion-context' || i.name === 'dsh-batch-tool-calls'), 'absent plugins must not appear as installed')
+  assert.ok(!bare.plugins.some((p) => /billion-context|dsh-batch-tool-calls|dsh-codexserver-cost-bridge/.test(p.owner || '')), 'absent plugins are not listed as saving plugins')
+  const opts = Object.fromEntries(bare.opportunities.map((i) => [i.key, i]))
+  assert.ok(Math.abs(opts.output.savedCny - 2) < 1e-9, 'output price ¥8/M from this machine, not a fixed reference price')
+  assert.ok(Math.abs(opts.context.savedCny - 1.5) < 1e-9, 'context opportunity uses this machine cache-read price and call count')
+  const full = await buildReport({ sessionId: 'session-local', nowMs: at, deps: { ...base, profileDeps: { 'billion-context': '1', 'dsh-batch-tool-calls': '1', 'dsh-codexserver-cost-bridge': '1' } } })
+  const si = Object.fromEntries(full.sessionItems.map((i) => [i.key, i]))
+  assert.ok(si.compress && Math.abs(si.compress.savedCny - 0.2) < 1e-9, 'compression saving uses installed flag, local cache price and call count')
+  assert.ok(si.batch && Math.abs(si.batch.savedCny - 2) < 1e-9, 'batch saving only when dsh-batch-tool-calls is installed')
+  assert.ok(full.plugins.some((p) => String(p.owner).includes('dsh-codexserver-cost-bridge')))
+})
+
+test('machine-local CNY price file drives the whole report without cost-meter or optional compression plugins', async () => {
+  const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'radar-cny-'))
+  try {
+    const at = Date.UTC(2027, 0, 1, 5, 0, 0) // 13:00 Asia/Shanghai, DeepSeek off-peak window
+    const home = path.join(dir, '.dsh')
+    const sessionId = 'session-cnyhome'
+    const ws = path.join(home, 'sessions', 'ws', sessionId)
+    await mkdir(ws, { recursive: true })
+    await mkdir(path.join(home, 'storages', 'dsh-cost-guard'), { recursive: true })
+    await writeFile(path.join(home, 'storages', 'dsh-cost-guard', 'pricing.json'), JSON.stringify({
+      currency: 'CNY', symbol: '¥', exchangeRate: 6.9, peakEnabled: true, peakEffectiveAt: '2020-01-01T00:00:00Z',
+      peakWindows: [{ start: 1, end: 4 }, { start: 6, end: 10 }], peakHolidays: [],
+      prices: { currency: 'CNY', models: { 'deepseek-v4.1-flash': {
+        billingMode: 'deepseek-peak', cacheHit: 0.02, cacheMiss: 1, cacheWrite: 1, output: 4,
+        offPeak: { cacheHit: 0.02, cacheMiss: 1, cacheWrite: 1, output: 4 },
+        peak: { cacheHit: 0.04, cacheMiss: 2, cacheWrite: 2, output: 8 },
+      } } },
+    }))
+    await writeFile(path.join(ws, 'session.v4.jsonl'), [
+      JSON.stringify({ type: 'session', id: sessionId, time: at - 1000, createdAt: at - 1000 }),
+      JSON.stringify({ type: 'assistant/message', time: at, data: { turn: 1, step: 1,
+        message: { source: { provider: 'deepseek-account', model: 'deepseek-v4.1-flash' } },
+        usage: { inputTokens: 1_000_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1_000_000 } } }),
+    ].join('\n') + '\n')
+    const deps = { profileDeps: {}, bridgeState: { version: 2, sessions: {} }, projections: new Map() }
+    const r = await buildReport({ sessionId, dshHome: home, nowMs: at + 2000, deps })
+    assert.ok(r.live && r.live.available && r.live.turn.hasData, 'report uses the self-calculated trajectory')
+    assert.ok(Math.abs(r.live.session.costCny - 5) < 1e-9, `CNY table is not multiplied by the exchange rate twice, got ${r.live.session.costCny}`)
+    assert.ok(Math.abs(r.live.turn.costCny - 5) < 1e-9, 'current round total is also CNY once')
+    assert.ok(Math.abs(r.today.totalCny - 5) < 1e-9, `today total is CNY once, got ${JSON.stringify(r.today)}`)
+    const opts = Object.fromEntries(r.opportunities.map((i) => [i.key, i]))
+    assert.ok(Math.abs(opts.output.savedCny - 1) < 1e-9, 'output opportunity follows local ¥4/M output price')
+    assert.ok(!r.opportunities.some((i) => i.key === 'compression' || i.key === 'batch'), 'uninstalled compression/batch plugins produce no opportunity rows')
+    assert.ok(!r.sessionItems.some((i) => i.key === 'compress' || i.key === 'batch'), 'no fabricated session savings')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })
 
 for (const [name, fn] of tests) {
