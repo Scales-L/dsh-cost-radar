@@ -1,8 +1,8 @@
 {
   "name": "dsh-cost-radar",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "type": "module",
-  "description": "DSH Cost Radar：DeepSeek Harness 的实时费用与费用优化插件。根据 DSH 会话日志与价格表在本地计算单步、本轮和整场会话的费用构成，提供右侧栏双环形图、费用瀑布、优化空间、长期视角、已装插件费用评估与报表导出；支持自动整理工具结果、空闲时压缩上下文和拦截无效调用。可选联动 dsh-codexserver-cost-bridge，把 Codex 原生用量按步骤并入本轮花费和步骤列表。金额均为本地估算。",
+  "description": "DSH Cost Radar：DeepSeek Harness 的实时费用与费用优化插件。根据 DSH 会话日志与价格表在本地计算单步、本轮和整场会话的费用构成，提供右侧栏双环形图、账户余额与运行中每分钟消耗、费用瀑布、优化空间、长期视角、已装插件费用评估与报表导出；支持自动整理工具结果、空闲时压缩上下文和拦截无效调用。可选联动 dsh-codexserver-cost-bridge，把 Codex 原生用量按步骤并入本轮花费和步骤列表。金额均为本地估算。",
   "license": "MIT",
   "author": "Scales-L",
   "homepage": "https://github.com/Scales-L/dsh-cost-radar#readme",
@@ -13,7 +13,7 @@
   "bugs": {
     "url": "https://github.com/Scales-L/dsh-cost-radar/issues"
   },
-  "keywords": ["deepseek-harness", "dsh", "dsh-plugin", "cost", "live-fee", "cost-optimization-waterfall", "budget-guard", "codex", "step-cost"],
+  "keywords": ["deepseek-harness", "dsh", "dsh-plugin", "cost", "live-fee", "cost-optimization-waterfall", "budget-guard", "balance", "burn-rate", "codex", "step-cost"],
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
@@ -25,7 +25,7 @@
   "files": ["index.js", "client.js", "lib/*.js", "lib/*.json", "cordis.patch.yml", "locale/*.json", "icon.svg", "README.md", "LICENSE", "test/*.mjs"],
   "scripts": {
     "test": "node test/guard.test.mjs",
-    "check": "node --check index.js && node --check client.js && node --check lib/guard.js && node --check lib/auto.js && node --check lib/analyzer.js && node --check lib/selfcost.js"
+    "check": "node --check index.js && node --check client.js && node --check lib/guard.js && node --check lib/balance.js && node --check lib/auto.js && node --check lib/analyzer.js && node --check lib/selfcost.js"
   },
   "engines": { "node": ">=22" },
   "dsh": {

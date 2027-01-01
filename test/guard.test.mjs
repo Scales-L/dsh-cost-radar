@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
 import zlib from 'node:zlib'
-import { buildLive, buildReport, buildWaterfall, classifyTask, collectSessions, exchangeRateOf, leafKeyOf, localDayKey, peakStatus, predict, quantile, readProjections, stepCategoryLabel, summarizeParts } from '../lib/guard.js'
+import { buildLive, buildBurnRates, buildReport, buildWaterfall, classifyTask, collectSessions, exchangeRateOf, leafKeyOf, localDayKey, mergeActiveMs, peakStatus, predict, quantile, readProjections, stepCategoryLabel, summarizeParts } from '../lib/guard.js'
 import { createReportHandler, fetchSessionTrajectory, REPORT_ROUTE, SETTINGS_ROUTE, normalizeSettings, createSettingsHandler, createToolGuard, setupPromptReview } from '../index.js'
 import { createAutoBook, estimateTokens, recordAuto, summarizeAuto } from '../lib/auto.js'
 import { defaultPricing, isPeakAt, loadSelfPricing, parseSessionEvents, quoteUsage, unitPrices } from '../lib/selfcost.js'
+import { createBalanceReader, convertBalanceToCny, parseAccountBalance, parseMeterBalance } from '../lib/balance.js'
 
 let passed = 0
 const tests = []
@@ -1074,7 +1075,7 @@ test('0.10 package rename: unscoped dsh-cost-radar in package/bundle/client/loca
   const here = path.dirname(fileURLToPath(import.meta.url))
   const pkg = JSON.parse(fs.readFileSync(path.join(here, '..', 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-cost-radar')
-  assert.equal(pkg.version, '0.12.0')
+  assert.equal(pkg.version, '0.13.0')
   assert.ok(pkg.homepage.includes('github.com/Scales-L/dsh-cost-radar'))
   assert.ok(pkg.repository.url.includes('github.com/Scales-L/dsh-cost-radar.git'))
   const patch = fs.readFileSync(path.join(here, '..', 'cordis.patch.yml'), 'utf8')
@@ -1331,6 +1332,124 @@ test('machine-local CNY price file drives the whole report without cost-meter or
     assert.ok(Math.abs(opts.output.savedCny - 1) < 1e-9, 'output opportunity follows local ¥4/M output price')
     assert.ok(!r.opportunities.some((i) => i.key === 'compression' || i.key === 'batch'), 'uninstalled compression/batch plugins produce no opportunity rows')
     assert.ok(!r.sessionItems.some((i) => i.key === 'compress' || i.key === 'batch'), 'no fabricated session savings')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+test('balance: account wallets first, cost-meter fallback, currency conversion and graceful degradation', async () => {
+  const at = Date.UTC(2027, 0, 1, 5, 0, 0)
+  const acct = parseAccountBalance({ status: 'ready', value: [{ currency: 'CNY', balance: 3.5 }], bonusWallets: [{ currency: 'CNY', balance: 1.2 }, { currency: 'USD', balance: 9 }] }, at)
+  assert.equal(acct.available, true)
+  assert.equal(acct.currency, 'CNY')
+  assert.ok(Math.abs(acct.amount - 4.7) < 1e-9)
+  assert.equal(acct.source, 'deepseek-account')
+  const usd = convertBalanceToCny({ ...acct, currency: 'USD', amount: 2 }, 7)
+  assert.equal(usd.amountCny, 14)
+  assert.equal(usd.converted, true)
+  assert.equal(parseMeterBalance({ status: 'ok', totalBalance: 8.8, currency: 'CNY' }).amount, 8.8)
+
+  const t = { now: at }
+  let accountCalls = 0
+  const reader = createBalanceReader({
+    now: () => t.now,
+    getAccount: () => ({ getBalance: async () => { accountCalls += 1; return { status: 'ready', value: [{ currency: 'CNY', balance: 5 }] } } }),
+    getCostMeter: () => ({ getState: async () => ({ balance: { status: 'ok', totalBalance: 1 } }) }),
+  })
+  assert.equal((await reader.get()).amount, 5)
+  t.now += 30000
+  assert.equal((await reader.get()).amount, 5, 'successful lookup is cached')
+  assert.equal(accountCalls, 1)
+
+  const fallback = createBalanceReader({
+    now: () => at,
+    getAccount: () => ({ getBalance: async () => ({ status: 'error', message: 'no login' }) }),
+    getCostMeter: () => ({ getState: async () => ({ balance: { status: 'ok', totalBalance: 2.5, currency: 'CNY' } }) }),
+  })
+  assert.equal((await fallback.get()).amount, 2.5)
+  const none = createBalanceReader({
+    now: () => at,
+    getAccount: () => { throw new Error('no service') },
+    getCostMeter: () => null,
+  })
+  const missing = await none.get()
+  assert.equal(missing.available, false)
+  assert.equal(convertBalanceToCny(missing, 7).amountCny, null)
+})
+
+test('burn rate: running-only, merged active intervals exclude idle gaps and overlap', () => {
+  const now = 10_000_000
+  const m = 60000
+  const live = {
+    turnOpen: true, lastTurn: 2,
+    turn: { number: 2, costCny: 1.2, startedAtMs: now - 10 * m, stepList: [] },
+    session: { costCny: 3, firstAtMs: now - 30 * m },
+  }
+  const active = [
+    { sessionId: 'session-x', turn: 1, startMs: now - 30 * m, endMs: now - 20 * m, open: false },
+    { sessionId: 'session-x', turn: 2, startMs: now - 10 * m, endMs: null, open: true, lastAtMs: now - 5 * m },
+    // An older session that crashed while a turn was still marked open must
+    // stop at its last logged event instead of counting up to "now".
+    { sessionId: 'session-old', turn: 1, startMs: now - 100 * m, endMs: null, open: true, lastAtMs: now - 90 * m },
+    // Overlapping interval from another session is counted once in today's union.
+    { sessionId: 'session-y', turn: 1, startMs: now - 12 * m, endMs: now - 5 * m, open: false },
+  ]
+  const burn = buildBurnRates({
+    nowMs: now, sessionId: 'session-x', live, active,
+    turnTotalCny: 1.2, sessionTotalCny: 3, todayTotalCny: 4.4, dayStartMs: now - 2 * 60 * m,
+  })
+  assert.equal(burn.running, true)
+  assert.equal(burn.turnActiveMs, 10 * m)
+  assert.ok(Math.abs(burn.turnCnyPerMin - 0.12) < 1e-9)
+  assert.equal(burn.sessionActiveMs, 20 * m, 'two 10-minute turns; stale open intervals are not live')
+  assert.ok(Math.abs(burn.sessionCnyPerMin - 0.15) < 1e-9)
+  assert.equal(burn.todayActiveMs, 32 * m, '10 + 10 + 10 + union overlap 2 = 32 minutes')
+  assert.ok(Math.abs(burn.todayCnyPerMin - 4.4 / 32) < 1e-9)
+  // Same-session overlapping intervals are merged as a union too.
+  assert.equal(mergeActiveMs([
+    { sessionId: 'session-x', turn: 1, startMs: now - 10 * m, endMs: now - 4 * m },
+    { sessionId: 'session-x', turn: 2, startMs: now - 6 * m, endMs: now - 2 * m },
+  ], { nowMs: now, sessionId: 'session-x', onlySession: true }), 8 * m)
+  const idle = buildBurnRates({ nowMs: now, sessionId: 'session-x', live: { ...live, turnOpen: false }, active, turnTotalCny: 1.2, sessionTotalCny: 3, todayTotalCny: 4.4 })
+  assert.equal(idle.running, false)
+  assert.deepEqual([idle.turnCnyPerMin, idle.sessionCnyPerMin, idle.todayCnyPerMin], [0, 0, 0], 'idle sessions report zero burn rate')
+})
+
+test('burn rate: an unclosed turn/start event makes the live report running without cost-meter', async () => {
+  const { mkdtemp, mkdir, writeFile, rm } = await import('node:fs/promises')
+  const os = await import('node:os')
+  const path = await import('node:path')
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'radar-burn-'))
+  try {
+    const at = Date.UTC(2027, 0, 1, 5, 0, 0)
+    const home = path.join(dir, '.dsh')
+    const sessionId = 'session-burnhome'
+    const ws = path.join(home, 'sessions', 'ws', sessionId)
+    await mkdir(ws, { recursive: true })
+    await mkdir(path.join(home, 'storages', 'dsh-cost-guard'), { recursive: true })
+    await writeFile(path.join(home, 'storages', 'dsh-cost-guard', 'pricing.json'), JSON.stringify({
+      currency: 'CNY', symbol: '¥', exchangeRate: 6.9, peakEnabled: false,
+      prices: { currency: 'CNY', models: { 'deepseek-v4.1-flash': { currency: 'CNY', cacheHit: 0.02, cacheMiss: 1, cacheWrite: 1, output: 4 } } },
+    }))
+    await writeFile(path.join(ws, 'session.v4.jsonl'), [
+      JSON.stringify({ type: 'session', id: sessionId, time: at - 2000, createdAt: at - 2000 }),
+      JSON.stringify({ type: 'turn/start', time: at, data: { turn: 1 } }),
+      JSON.stringify({ type: 'user/message', time: at + 1000, data: { turn: 1, text: 'test' } }),
+      JSON.stringify({ type: 'assistant/message', time: at + 2000, data: { turn: 1, step: 1,
+        message: { source: { provider: 'deepseek-account', model: 'deepseek-v4.1-flash' } },
+        usage: { inputTokens: 1_000_000, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1_000_000 } } }),
+    ].join('\n') + '\n')
+    const deps = { profileDeps: {}, bridgeState: { version: 2, sessions: {} }, projections: new Map() }
+    const r = await buildReport({ sessionId, dshHome: home, nowMs: at + 60000, deps })
+    assert.equal(r.live.turnOpen, true, 'open turn/start is enough to mark the turn running')
+    assert.equal(r.live.lastTurn, 1)
+    assert.equal(r.live.turn.startedAtMs, at)
+    assert.equal(r.burn.running, true)
+    assert.ok(Math.abs(r.burn.turnActiveMs - 60000) < 1e-9)
+    assert.ok(Math.abs(r.live.turn.costCny - 5) < 1e-9)
+    assert.ok(Math.abs(r.burn.turnCnyPerMin - 5) < 1e-9, '¥5 over one running minute')
+    assert.ok(Math.abs(r.burn.sessionCnyPerMin - 5) < 1e-9)
+    assert.ok(Math.abs(r.burn.todayCnyPerMin - 5) < 1e-9)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }

@@ -131,6 +131,19 @@ window.__ModuleLoader__.load({
       buttonPrimary: { appearance: 'none', border: `1px solid ${C.accent}`, background: 'rgba(77,141,255,0.18)', color: C.text, borderRadius: '8px', padding: '6px 14px', fontSize: '12px', cursor: 'pointer', fontFamily: 'inherit', flexShrink: 0, fontWeight: 600 },
       buttonMini: { appearance: 'none', border: `1px solid ${C.border}`, background: 'transparent', color: C.secondary, borderRadius: '6px', padding: '1px 7px', fontSize: '11px', cursor: 'pointer', fontFamily: 'inherit', flexShrink: 0 },
       note: { color: C.secondary, fontSize: '12px', padding: '10px 12px', border: `1px solid ${C.border}`, borderRadius: '10px', background: C.card },
+      balanceCard: { boxSizing: 'border-box', border: `1px solid ${C.border}`, borderRadius: '12px', padding: '12px 14px', background: C.card, display: 'flex', flexDirection: 'column', gap: '8px', minWidth: 0 },
+      balanceHead: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' },
+      balanceLabel: { fontSize: '12px', color: C.secondary },
+      balanceValue: { fontSize: '24px', fontWeight: 680, letterSpacing: '0.3px', fontVariantNumeric: 'tabular-nums', lineHeight: 1.15 },
+      balanceValueMuted: { fontSize: '18px', fontWeight: 650, color: C.secondary, lineHeight: 1.15 },
+      balanceSub: { fontSize: '11px', color: C.secondary, lineHeight: 1.4 },
+      burnBox: { paddingTop: '8px', borderTop: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: '6px' },
+      burnTitleRow: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' },
+      burnGrid: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px' },
+      burnCell: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0, padding: '6px 7px', borderRadius: '8px', background: 'rgba(128,128,128,0.07)' },
+      burnLabel: { fontSize: '11px', color: C.secondary },
+      burnValue: { fontSize: '12px', fontWeight: 650, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+      burnBadge: { fontSize: '11px', padding: '1px 7px', borderRadius: '999px', border: '1px solid', whiteSpace: 'nowrap', flexShrink: 0 },
       cards: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '12px' },
       card: { boxSizing: 'border-box', border: `1px solid ${C.border}`, borderRadius: '12px', padding: '12px 14px', background: C.card, display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 },
       cardTitle: { fontSize: '12px', color: C.secondary },
@@ -484,6 +497,36 @@ window.__ModuleLoader__.load({
         props.hint ? h('div', { style: S.formula }, props.hint) : h('div', { style: S.formula }, '数据由插件根据 DSH 会话日志自行计算（只含已完成调用；正在流式生成的那一次在完成后才计入）。上方环图每一步单独一片，颜色与下方步骤列表的圆点一致；每步下方直接列出计费分桶，点开可查看该步自己的饼图。'))
     }
 
+    function BalanceCard(props) {
+      const b = props.balance || {}
+      const burn = props.burn || {}
+      const running = !!burn.running
+      const available = !!(b.available && b.amountCny !== null && b.amountCny !== undefined && Number.isFinite(Number(b.amountCny)))
+      const fmtBalance = (n) => {
+        const v = Number(n) || 0
+        const abs = Math.abs(v)
+        return `¥${v.toFixed(abs > 0 && abs < 0.01 ? 4 : 2)}`
+      }
+      const fmtRate = (n) => `¥${Math.max(0, Number(n) || 0).toFixed(4)}/分`
+      const rows = [['本轮', burn.turnCnyPerMin], ['本会话', burn.sessionCnyPerMin], ['本日', burn.todayCnyPerMin]]
+      return h('div', { style: S.balanceCard, 'data-balance-card': '1', 'data-running': running ? '1' : '0' },
+        h('div', { style: S.balanceHead },
+          h('div', { style: S.balanceLabel }, '当前余额'),
+          h('span', { style: { ...S.burnBadge, color: running ? C.good : C.secondary, borderColor: running ? C.good : C.border } }, running ? '运行中' : '空闲')),
+        h('div', { style: available ? S.balanceValue : S.balanceValueMuted, 'data-balance-value': '1' }, available ? fmtBalance(b.amountCny) : '暂不可用'),
+        h('div', { style: S.balanceSub }, available
+          ? '账户可用余额（含赠金）'
+          : '当前环境没有返回可用余额，不影响费用统计。'),
+        h('div', { style: S.burnBox },
+          h('div', { style: S.burnTitleRow },
+            h('div', { style: S.balanceLabel }, '每分钟消耗'),
+            h('span', { style: S.balanceSub }, running ? '仅在运行中计费' : '空闲不计算')),
+          h('div', { style: S.burnGrid }, ...rows.map(([label, value]) => h('div', { key: label, style: S.burnCell, 'data-burn': label },
+            h('span', { style: S.burnLabel }, label),
+            h('b', { style: S.burnValue }, running ? fmtRate(value) : '—')))),
+          running ? null : h('div', { style: S.balanceSub }, '开始生成或调用后自动出现实时速率。')))
+    }
+
     // Waterfall: one stacked bar (saved segments + actual) followed by itemized steps.
     function WaterfallCard(props) {
       const wf = props.wf || { baselineCny: 0, actualCny: 0, totalSavedCny: 0, steps: [], self: null }
@@ -725,6 +768,7 @@ window.__ModuleLoader__.load({
         g.error ? h('div', { style: S.error }, `读取失败：${g.error}`) : null,
         !data && !g.error ? h('div', { style: S.empty }, g.note ? `等待会话开始计费…` : '正在读取…') : null,
         data ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } },
+          h(BalanceCard, { balance: data.balance, burn: data.burn }),
           h(StepSpend, {
             live: live || {},
             title: '当前单步花费',
