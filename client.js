@@ -138,11 +138,12 @@ window.__ModuleLoader__.load({
       balanceValueMuted: { fontSize: '18px', fontWeight: 650, color: C.secondary, lineHeight: 1.15 },
       balanceSub: { fontSize: '11px', color: C.secondary, lineHeight: 1.4 },
       burnBox: { paddingTop: '8px', borderTop: `1px solid ${C.border}`, display: 'flex', flexDirection: 'column', gap: '6px' },
-      burnTitleRow: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' },
+      burnTitleRow: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', flexWrap: 'wrap' },
       burnGrid: { display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '6px' },
       burnCell: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0, padding: '6px 7px', borderRadius: '8px', background: 'rgba(128,128,128,0.07)' },
       burnLabel: { fontSize: '11px', color: C.secondary },
       burnValue: { fontSize: '12px', fontWeight: 650, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+      burnMeta: { fontSize: '10px', color: C.secondary, lineHeight: '1.35', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
       burnBadge: { fontSize: '11px', padding: '1px 7px', borderRadius: '999px', border: '1px solid', whiteSpace: 'nowrap', flexShrink: 0 },
       cards: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '12px' },
       card: { boxSizing: 'border-box', border: `1px solid ${C.border}`, borderRadius: '12px', padding: '12px 14px', background: C.card, display: 'flex', flexDirection: 'column', gap: '4px', minWidth: 0 },
@@ -508,7 +509,23 @@ window.__ModuleLoader__.load({
         return `¥${v.toFixed(abs > 0 && abs < 0.01 ? 4 : 2)}`
       }
       const fmtRate = (n) => `¥${Math.max(0, Number(n) || 0).toFixed(4)}/分`
-      const rows = [['本轮', burn.turnCnyPerMin], ['本会话', burn.sessionCnyPerMin], ['本日', burn.todayCnyPerMin]]
+      const fmtMinutes = (ms) => {
+        const v = Math.max(0, Number(ms) || 0)
+        if (!(v > 0)) return '—'
+        const m = v / 60000
+        return m < 1 ? '<1 分' : `${m.toFixed(1)} 分`
+      }
+      const fmtSpend = (n) => {
+        const v = Math.max(0, Number(n) || 0)
+        return `¥${v.toFixed(v > 0 && v < 1 ? 4 : 2)}`
+      }
+      const sessionRateOn = !!burn.sessionHasActivity
+      const todayRateOn = !!burn.todayHasActivity
+      const rows = [
+        ['本轮', burn.turnCnyPerMin, running, burn.turnActiveMs, burn.turnCostCny, !!burn.turnHasActivity, '当前轮次：空闲时不显示实时速率，时长与花费保留最近一轮记录'],
+        ['本会话', burn.sessionCnyPerMin, sessionRateOn, burn.sessionActiveMs, burn.sessionCostCny, sessionRateOn, '本会话活跃时段均值与累计时长，空闲时间不计入'],
+        ['本日', burn.todayCnyPerMin, todayRateOn, burn.todayActiveMs, burn.todayCostCny, todayRateOn, '今日活跃时段均值与累计时长，空闲时间与重叠时段不计入'],
+      ]
       return h('div', { style: S.balanceCard, 'data-balance-card': '1', 'data-running': running ? '1' : '0' },
         h('div', { style: S.balanceHead },
           h('div', { style: S.balanceLabel }, '当前余额'),
@@ -520,11 +537,13 @@ window.__ModuleLoader__.load({
         h('div', { style: S.burnBox },
           h('div', { style: S.burnTitleRow },
             h('div', { style: S.balanceLabel }, '每分钟消耗'),
-            h('span', { style: S.balanceSub }, running ? '仅在运行中计费' : '空闲不计算')),
-          h('div', { style: S.burnGrid }, ...rows.map(([label, value]) => h('div', { key: label, style: S.burnCell, 'data-burn': label },
+            h('span', { style: S.balanceSub }, running ? '本轮实时 · 会话/日为活跃均值' : '本轮空闲 · 会话/日为活跃均值')),
+          h('div', { style: S.burnGrid }, ...rows.map(([label, value, on, ms, costVal, hasActivity, hint]) => h('div', { key: label, style: S.burnCell, 'data-burn': label, title: hint },
             h('span', { style: S.burnLabel }, label),
-            h('b', { style: S.burnValue }, running ? fmtRate(value) : '—')))),
-          running ? null : h('div', { style: S.balanceSub }, '开始生成或调用后自动出现实时速率。')))
+            h('b', { style: S.burnValue }, on ? fmtRate(value) : '—'),
+            h('span', { style: S.burnMeta }, `运行 ${hasActivity ? fmtMinutes(ms) : '—'}`),
+            h('span', { style: S.burnMeta }, `花费 ${hasActivity || Number(costVal) > 0 ? fmtSpend(costVal) : '—'}`)))),
+          h('div', { style: S.balanceSub }, '本轮空闲时仅隐藏实时速率。运行时长按活跃时段累计，空闲时间不计入；花费为该范围对应的已计费金额。')))
     }
 
     // Waterfall: one stacked bar (saved segments + actual) followed by itemized steps.

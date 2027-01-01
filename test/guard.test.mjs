@@ -1075,7 +1075,7 @@ test('0.10 package rename: unscoped dsh-cost-radar in package/bundle/client/loca
   const here = path.dirname(fileURLToPath(import.meta.url))
   const pkg = JSON.parse(fs.readFileSync(path.join(here, '..', 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-cost-radar')
-  assert.equal(pkg.version, '0.13.0')
+  assert.equal(pkg.version, '0.13.1')
   assert.ok(pkg.homepage.includes('github.com/Scales-L/dsh-cost-radar'))
   assert.ok(pkg.repository.url.includes('github.com/Scales-L/dsh-cost-radar.git'))
   const patch = fs.readFileSync(path.join(here, '..', 'cordis.patch.yml'), 'utf8')
@@ -1377,7 +1377,7 @@ test('balance: account wallets first, cost-meter fallback, currency conversion a
   assert.equal(convertBalanceToCny(missing, 7).amountCny, null)
 })
 
-test('burn rate: running-only, merged active intervals exclude idle gaps and overlap', () => {
+test('burn rate: current turn is running-only, session/day active averages stay visible while idle', () => {
   const now = 10_000_000
   const m = 60000
   const live = {
@@ -1400,6 +1400,8 @@ test('burn rate: running-only, merged active intervals exclude idle gaps and ove
   })
   assert.equal(burn.running, true)
   assert.equal(burn.turnActiveMs, 10 * m)
+  assert.equal(burn.turnHasActivity, true)
+  assert.equal(burn.turnCostCny, 1.2)
   assert.ok(Math.abs(burn.turnCnyPerMin - 0.12) < 1e-9)
   assert.equal(burn.sessionActiveMs, 20 * m, 'two 10-minute turns; stale open intervals are not live')
   assert.ok(Math.abs(burn.sessionCnyPerMin - 0.15) < 1e-9)
@@ -1410,9 +1412,54 @@ test('burn rate: running-only, merged active intervals exclude idle gaps and ove
     { sessionId: 'session-x', turn: 1, startMs: now - 10 * m, endMs: now - 4 * m },
     { sessionId: 'session-x', turn: 2, startMs: now - 6 * m, endMs: now - 2 * m },
   ], { nowMs: now, sessionId: 'session-x', onlySession: true }), 8 * m)
-  const idle = buildBurnRates({ nowMs: now, sessionId: 'session-x', live: { ...live, turnOpen: false }, active, turnTotalCny: 1.2, sessionTotalCny: 3, todayTotalCny: 4.4 })
+  const idle = buildBurnRates({ nowMs: now, sessionId: 'session-x', live: { ...live, turnOpen: false }, active, turnTotalCny: 1.2, sessionTotalCny: 3, todayTotalCny: 4.4, dayStartMs: now - 2 * 60 * m })
   assert.equal(idle.running, false)
-  assert.deepEqual([idle.turnCnyPerMin, idle.sessionCnyPerMin, idle.todayCnyPerMin], [0, 0, 0], 'idle sessions report zero burn rate')
+  assert.equal(idle.turnCnyPerMin, 0, 'the idle current turn has no live rate')
+  assert.equal(idle.turnActiveMs, 5 * m, 'the idle turn keeps its recorded active span for the duration column')
+  assert.equal(idle.turnHasActivity, true)
+  assert.equal(idle.turnCostCny, 1.2, 'the idle turn keeps its spend for the spend column')
+  assert.equal(idle.sessionHasActivity, true, 'session active average remains visible while the current turn is idle')
+  assert.equal(idle.sessionActiveMs, 15 * m, 'finished turn 10m + unclosed turn stops at its last logged event 5m')
+  assert.ok(Math.abs(idle.sessionCnyPerMin - 3 / 15) < 1e-9)
+  assert.equal(idle.todayHasActivity, true, 'today active average remains visible while the current turn is idle')
+  assert.equal(idle.todayActiveMs, 27 * m, 'old 10m + finished 10m + union of overlapping recent 7m; no idle gap in the denominator')
+  assert.ok(Math.abs(idle.todayCnyPerMin - 4.4 / 27) < 1e-9)
+
+  // A truly unused session has no active average for either column.
+  const blank = buildBurnRates({
+    nowMs: now, sessionId: 'session-none', live: { turnOpen: false, lastTurn: 1, turn: { number: 1 }, session: {} },
+    active: [], sessionTotalCny: 0, todayTotalCny: 0, dayStartMs: now - 2 * 60 * m,
+  })
+  assert.equal(blank.running, false)
+  assert.equal(blank.turnHasActivity, false)
+  assert.equal(blank.sessionHasActivity, false)
+  assert.equal(blank.todayHasActivity, false)
+  assert.deepEqual([blank.turnCnyPerMin, blank.sessionCnyPerMin, blank.todayCnyPerMin], [0, 0, 0])
+
+  // Without interval logs, the idle fallback uses the recorded first..last activity span, not "now".
+  const spanOnly = buildBurnRates({
+    nowMs: now, sessionId: 'session-z',
+    live: { turnOpen: false, lastTurn: 1, turn: {}, session: { firstAtMs: now - 12 * m, lastAtMs: now - 7 * m, costCny: 0.5 } },
+    active: [], sessionTotalCny: 0.5, todayTotalCny: 1.5, dayStartMs: now - 2 * 60 * m,
+  })
+  assert.equal(spanOnly.sessionActiveMs, 5 * m)
+  assert.equal(spanOnly.turnHasActivity, false)
+  assert.equal(spanOnly.turnActiveMs, 0)
+  assert.ok(Math.abs(spanOnly.sessionCnyPerMin - 0.1) < 1e-9)
+  assert.equal(spanOnly.todayActiveMs, 5 * m)
+  assert.ok(Math.abs(spanOnly.todayCnyPerMin - 0.3) < 1e-9)
+
+  // A session that only ran yesterday has no active minutes today.
+  const yesterday = buildBurnRates({
+    nowMs: now, sessionId: 'session-old', live: { turnOpen: false, lastTurn: 1, turn: {}, session: { firstAtMs: now - 100 * m, lastAtMs: now - 90 * m, costCny: 1 } },
+    active: [{ sessionId: 'session-old', turn: 1, startMs: now - 100 * m, endMs: now - 90 * m }],
+    sessionTotalCny: 1, todayTotalCny: 0, dayStartMs: now - 60 * m,
+  })
+  assert.equal(yesterday.sessionHasActivity, true)
+  assert.equal(yesterday.sessionActiveMs, 10 * m)
+  assert.equal(yesterday.todayActiveMs, 0)
+  assert.equal(yesterday.todayHasActivity, false)
+  assert.equal(yesterday.todayCnyPerMin, 0)
 })
 
 test('burn rate: an unclosed turn/start event makes the live report running without cost-meter', async () => {
@@ -1449,10 +1496,24 @@ test('burn rate: an unclosed turn/start event makes the live report running with
     assert.ok(Math.abs(r.live.turn.costCny - 5) < 1e-9)
     assert.ok(Math.abs(r.burn.turnCnyPerMin - 5) < 1e-9, '¥5 over one running minute')
     assert.ok(Math.abs(r.burn.sessionCnyPerMin - 5) < 1e-9)
-    assert.ok(Math.abs(r.burn.todayCnyPerMin - 5) < 1e-9)
+  assert.ok(Math.abs(r.burn.todayCnyPerMin - 5) < 1e-9)
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+test('0.13.1 balance card shows active minutes and spend under each rate column', async () => {
+  const fs = await import('node:fs')
+  const path = await import('node:path')
+  const here = path.dirname(fileURLToPath(import.meta.url))
+  const src = fs.readFileSync(path.join(here, '..', 'client.js'), 'utf8')
+  for (const needle of [
+    'burn.turnActiveMs', 'burn.sessionActiveMs', 'burn.todayActiveMs',
+    'burn.turnCostCny', 'burn.sessionCostCny', 'burn.todayCostCny',
+    "['本轮', burn.turnCnyPerMin, running,", '本轮空闲时仅隐藏实时速率',
+    '`运行 ${hasActivity ? fmtMinutes(ms) : \'—\'}`',
+    '`花费 ${hasActivity || Number(costVal) > 0 ? fmtSpend(costVal) : \'—\'}`',
+  ]) assert.ok(src.includes(needle), `balance card source keeps: ${needle}`)
 })
 
 for (const [name, fn] of tests) {
