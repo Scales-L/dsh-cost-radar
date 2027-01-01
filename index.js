@@ -95,7 +95,9 @@ export async function saveSettings(dshHome, settings) {
 
 export function createSettingsHandler({ settings, onApply, persist, logger } = {}) {
   return async function handleSettings(req, res, peer) {
-    if (peer?.principal?.kind !== 'owner') { send(res, 403, { ok: false, error: 'owner access required' }); return }
+    // DSH before 0.2.2-rc.2 invokes HTTP handlers without a Peer argument.
+    // Only refuse when an explicit non-owner principal was supplied.
+    if (peer?.principal && peer.principal.kind !== 'owner') { send(res, 403, { ok: false, error: 'owner access required' }); return }
     if (req.method === 'GET' || req.method === 'HEAD') {
       if (req.method === 'HEAD') { res.writeHead(200, JSON_HEADERS); res.end(); return }
       send(res, 200, { ok: true, settings: { ...settings } })
@@ -177,7 +179,9 @@ export function createReportHandler({ dshHome, options = {}, logger, cache, auto
   const state = cache || { projections: new Map() }
   let memo = null
   return async function handleReport(req, res, peer) {
-    if (peer?.principal?.kind !== 'owner') {
+    // DSH before 0.2.2-rc.2 invokes HTTP handlers without a Peer argument.
+    // Only refuse when an explicit non-owner principal was supplied.
+    if (peer?.principal && peer.principal.kind !== 'owner') {
       send(res, 403, { ok: false, error: 'owner access required' })
       return
     }

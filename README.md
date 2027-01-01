@@ -5,7 +5,7 @@ DSH Cost Radar 是面向 DeepSeek Harness 的费用可视化与费用优化插�
 - 主面板页签：**费用计算**
 - 右侧栏页签：**费用**
 - 包名与显示名：`dsh-cost-radar` / DSH Cost Radar
-- 版本：`0.11.0`
+- 版本：`0.11.1`
 
 ## 主要功能
 
@@ -66,6 +66,7 @@ DSH Cost Radar 是面向 DeepSeek Harness 的费用可视化与费用优化插�
 - DSH 插件页：填写 `dsh-cost-radar`
 - GitHub：<https://github.com/Scales-L/dsh-cost-radar>
 - 离线安装：使用 `plugin_manager install_bundle` 安装源码目录或分发包。
+- 兼容 DSH 0.2.2-rc.2 之前不向 HTTP 处理器传递 Peer 的版本；新版 DSH 下明确传入非所有者身份时仍返回 403。
 
 ## 数据与口径
 
@@ -104,6 +105,7 @@ npm test
 
 ## 版本记录
 
+- **0.11.1**：修复在 DSH 0.2.2-rc.2 之前的版本上打开右侧栏或保存设置时提示 `读取失败：owner access required` 的问题；旧版宿主不传 Peer 时正常放行，明确的非所有者身份仍被拒绝。
 - **0.11.0**：与 dsh-codexserver-cost-bridge 1.4.0 配合，把 Codex 原生用量按步骤并入当前轮次的单步环形图、本轮整轮构成、步骤列表与底部「本轮费用」；未安装桥接插件或缺少步骤数据时，DSH 自身统计与双环形图不受影响。
 - **0.10.2**：对外说明与界面文案正式化，文档聚焦功能、口径与使用方式，并补充与 `dsh-codexserver-cost-bridge` 的联动说明。
 - **0.10.1**：右侧栏上方环形图改为仅显示当前单步花费，下方环形图保持本轮第 1 至第 N 步累计。
