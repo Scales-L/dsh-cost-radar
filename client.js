@@ -41,6 +41,7 @@ window.__ModuleLoader__.load({
       'local-search': '#09c6a6',
       apply_patch: '#ff7642', write: '#ff8f5c', edit: '#ffb07a',
       cua: '#f08bb8', cua_run_code: '#f08bb8',
+      codex_tool: '#d47bff',
       compress: '#d786e8', skill: '#e2a1f0', todo_write: '#c7a6ff', send_message: '#b9a7ff',
       plugin_manager: '#9b7bf0',
       'web-search': '#21bbfc', web_search: '#21bbfc', web_fetch: '#ec65cc',

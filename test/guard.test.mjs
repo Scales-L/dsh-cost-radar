@@ -603,6 +603,50 @@ test('codex: conversation-native usage comes from bridge state v2 (today / total
   assert.deepEqual(r2.codex.days, [])
 })
 
+test('codex: per-step usage is merged into live turn, step list and step spend parts', async () => {
+  const codexStepState = {
+    version: 2,
+    sessions: {
+      'session-a.json': {
+        dshSessionId: 'session-a', model: 'deepseek-flash',
+        days: { '2026-12-30': { input: 1200, cached: 12000, output: 600, reasoning: 120, calls: 3, costUsd: 0.046 } },
+        steps: {
+          '7:2': { turn: 7, step: 2, atMs: nowMs - 2000, model: 'deepseek-flash', calls: 1, tokens: { input: 1000, cacheRead: 10000, cacheWrite: 0, output: 500, reasoning: 100 }, costUsd: 0.012, unpriced: false },
+          '7:3': { turn: 7, step: 3, atMs: nowMs - 1000, model: 'deepseek-flash', calls: 2, tokens: { input: 200, cacheRead: 2000, cacheWrite: 0, output: 100, reasoning: 20 }, costUsd: 0.034, unpriced: true },
+        },
+      },
+    },
+  }
+  const mine = new Map(projections)
+  mine.set('session-a', { ...projections.get('session-a'), turnOpen: true, lastTurn: 7 })
+  const native = {
+    cost: 0.3, apiCost: 0.3, totalSteps: 1, totalCalls: 1,
+    operationGroups: [{ kind: 'model', tools: ['pwsh'], cost: 0.3, calls: 1, steps: 1 }],
+    steps: [{ key: 't7-s1', turn: 7, step: 1, kind: 'model', tools: ['pwsh'], cost: 0.3, calls: 1, rows: [{ bucket: 'cacheRead', cost: 0.3, tokens: 100000 }] }],
+  }
+  const r = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState: codexStepState, projections: mine, trajectory: native } })
+  const live = r.live
+  assert.equal(live.turn.steps, 3)
+  assert.ok(Math.abs(live.turn.costCny - (0.3 + 0.012 + 0.034) * 6.5) < 1e-9, JSON.stringify(live.turn))
+  const codexSteps = live.turn.stepList.filter((s) => s.via === 'codex')
+  assert.equal(codexSteps.length, 2)
+  assert.ok(codexSteps.every((s) => s.turn === 7 && s.label === 'Codex 调用' && s.kind === 'tool' && s.tools[0] === 'codex_tool'))
+  const latest = live.recentSteps[0]
+  assert.equal(latest.via, 'codex')
+  assert.equal(latest.key, 'codex-7-3')
+  assert.deepEqual(latest.parts.map((p) => p.bucket).sort(), ['cacheRead', 'input', 'output'])
+  assert.ok(Math.abs(latest.parts.reduce((n, p) => n + p.sharePct, 0) - 100) < 1e-9)
+  assert.equal(live.turn.categories.some((c) => c.label === 'Codex 调用'), true)
+  assert.equal(r.live.available, true)
+  // Unpriced bridge step falls back to the bundled local price table, so the
+  // step is never dropped from the top ring when the bridge has no price yet.
+  const noPrice = JSON.parse(JSON.stringify(codexStepState))
+  noPrice.sessions['session-a.json'].steps['7:3'].costUsd = 0
+  const r2 = await buildReport({ sessionId: 'session-a', nowMs, deps: { ledger, bridgeState: noPrice, projections: mine, trajectory: native } })
+  const fallback = r2.live.recentSteps.find((s) => s.key === 'codex-7-3')
+  assert.ok(fallback && fallback.costCny > 0 && fallback.parts.length > 0, JSON.stringify(fallback))
+})
+
 test('wiring: guard owns the Codex view; bridge withdraws its standalone view when guard is present', async () => {
   const fs = await import('node:fs')
   const path = await import('node:path')
@@ -1021,7 +1065,7 @@ test('0.10 package rename: unscoped dsh-cost-radar in package/bundle/client/loca
   const here = path.dirname(fileURLToPath(import.meta.url))
   const pkg = JSON.parse(fs.readFileSync(path.join(here, '..', 'package.json'), 'utf8'))
   assert.equal(pkg.name, 'dsh-cost-radar')
-  assert.equal(pkg.version, '0.10.2')
+  assert.equal(pkg.version, '0.11.0')
   assert.ok(pkg.homepage.includes('github.com/Scales-L/dsh-cost-radar'))
   assert.ok(pkg.repository.url.includes('github.com/Scales-L/dsh-cost-radar.git'))
   const patch = fs.readFileSync(path.join(here, '..', 'cordis.patch.yml'), 'utf8')
